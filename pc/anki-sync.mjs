@@ -3,7 +3,8 @@
 // never chooses a full sync (Anki asks you, with "Cancel" as the default).
 //
 // Usage:
-//   node pc/anki-sync.mjs --auto    (Task Scheduler: skips if it already ran recently)
+//   node pc/anki-sync.mjs --auto    (Task Scheduler, every minute: syncs only when you pressed
+//                                    "🔄 زامن Anki" in the bot, or once a day after 18:00)
 //   node pc/anki-sync.mjs --force   (desktop shortcut: always runs)
 //   add --pause to keep the window open at the end
 //
@@ -123,17 +124,33 @@ async function postBot(cfg, path, body) {
 
 const report = (cfg, kind) => postBot(cfg, '/api/anki-problem', { kind }).catch(() => {});
 
+async function askBot(cfg) {
+  const res = await withTimeout(fetch(cfg.api + '/api/anki-request', { headers: { 'x-dash-token': cfg.k } }), 15000, 'anki-request');
+  if (!res.ok) throw new Error(`anki-request: HTTP ${res.status}`);
+  return res.json();
+}
+
 // ---------------------------------------------------------------- main
 
-async function shouldRun(state) {
-  if (mode === 'force' || !state.lastSuccess) return true;
-  const last = new Date(state.lastSuccess);
-  const now = new Date();
-  if (now - last >= 3 * 3600_000) return true;
-  // after 18:00 Cairo, make sure there was a run after 18:00 today
-  const n = cairo(now);
-  const l = cairo(last);
-  return n.minutes >= 18 * 60 && (l.date !== n.date || l.minutes < 18 * 60);
+const RETRY_MS = 15 * 60_000; // after a failed attempt, wait before opening Anki again
+
+/** --auto runs every minute: decide quietly whether to sync now. */
+async function decide(cfg, state) {
+  if (mode === 'force') return { run: true, requestAt: null };
+  let req = { requested: false, at: null };
+  try { req = await askBot(cfg); } catch { /* offline, or an older bot: stay quiet */ }
+  const now = Date.now();
+  const sinceAttempt = state.lastAttempt ? now - Date.parse(state.lastAttempt) : Infinity;
+  if (req.requested) {
+    if (req.at !== state.lastRequestAt || sinceAttempt >= RETRY_MS) return { run: true, requestAt: req.at };
+    return { run: false };
+  }
+  // once a day after 18:00 Cairo (or as soon as the PC is on after that)
+  const n = cairo(new Date());
+  const last = state.lastSuccess ? cairo(new Date(state.lastSuccess)) : null;
+  const doneToday = last && last.date === n.date && last.minutes >= 18 * 60;
+  if (n.minutes >= 18 * 60 && !doneToday && sinceAttempt >= RETRY_MS) return { run: true, requestAt: null };
+  return { run: false };
 }
 
 export async function main() {
@@ -142,14 +159,16 @@ export async function main() {
     cfg = JSON.parse(await readFile(CONFIG, 'utf8'));
     if (!API_RE.test(cfg.api) || !TOKEN_RE.test(cfg.k)) throw new Error('bad values');
   } catch {
-    await log(`no valid settings in ${CONFIG}. Run: node pc/setup.mjs`);
+    if (mode === 'force') await log(`no valid settings in ${CONFIG}. Run: node pc/setup.mjs`);
     return 2;
   }
-  const state = existsSync(STATE) ? JSON.parse(await readFile(STATE, 'utf8').catch(() => '{}')) : {};
-  if (!(await shouldRun(state))) {
-    await log('skip: synced recently');
-    return 0;
-  }
+  let state = {};
+  try { state = existsSync(STATE) ? JSON.parse(await readFile(STATE, 'utf8')) : {}; } catch { state = {}; }
+  const decision = await decide(cfg, state);
+  if (!decision.run) return 0; // the every-minute check stays silent
+  if (decision.requestAt) await log('requested from the bot');
+  state = { ...state, lastAttempt: new Date().toISOString(), lastRequestAt: decision.requestAt ?? state.lastRequestAt ?? null };
+  await writeFile(STATE, JSON.stringify(state), 'utf8');
 
   let started = false;
   if (!(await ankiUp())) {
@@ -194,7 +213,7 @@ export async function main() {
     if (started) await anki('guiExitAnki').catch(() => {});
     return 3;
   }
-  await writeFile(STATE, JSON.stringify({ lastSuccess: new Date().toISOString() }), 'utf8');
+  await writeFile(STATE, JSON.stringify({ ...state, lastSuccess: new Date().toISOString() }), 'utf8');
   if (started) await anki('guiExitAnki').catch(() => {});
   const week = days.slice(0, 7).reduce((a, d) => a + d.cards, 0);
   await log(`ok: today ${result.today} words, due ${status.due}, last 7 days ${week}, decks ${status.words} words`);

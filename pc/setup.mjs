@@ -45,29 +45,20 @@ await writeFile(CONFIG, JSON.stringify({ api, k }, null, 2), 'utf8');
 ps(`icacls ${q(CONFIG)} /inheritance:r /grant:r "\${env:USERNAME}:(R,W)" | Out-Null`);
 console.log(`   ✓ اتحفظ على الجهاز ده بس: ${CONFIG}`);
 
-// 2) Task Scheduler: daily 18:00; StartWhenAvailable runs a missed 18:00 as soon as the PC is on again.
-const args = `--headless ${'"' + NODE + '"'} ${'"' + SCRIPT + '"'} --auto`;
-const baseTask = [
-  `$action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument ${q(args)}`,
-  `$daily = New-ScheduledTaskTrigger -Daily -At 18:00`,
-  `$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew`,
-];
-const withLogon = [
-  ...baseTask,
-  `$logon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME`,
-  `$logon.Delay = 'PT2M'`,
-  `Register-ScheduledTask -TaskName ${q(TASK)} -Action $action -Trigger $daily,$logon -Settings $settings -Description 'Sends Anki review counts to the Deutsch tracker bot' -Force | Out-Null`,
-].join('; ');
-const dailyOnly = [
-  ...baseTask,
-  `Register-ScheduledTask -TaskName ${q(TASK)} -Action $action -Trigger $daily -Settings $settings -Description 'Sends Anki review counts to the Deutsch tracker bot' -Force | Out-Null`,
-].join('; ');
-try {
-  ps(withLogon);
-  console.log('2) ✓ المزامنة هتشتغل كل يوم الساعة 6، وكمان بعد ما تفتح الجهاز بدقيقتين.');
-} catch {
-  ps(dailyOnly);
-  console.log('2) ✓ المزامنة هتشتغل كل يوم الساعة 6. ولو الجهاز كان مقفول، هتشتغل أول ما يفتح.');
+// 2) Task Scheduler: a hidden check every minute while you're signed in. It only opens Anki
+//    when you press "🔄 زامن Anki" in the bot, or once a day after 18:00.
+registerTask();
+console.log('2) ✓ الكمبيوتر هيزامن لما تدوس "🔄 زامن Anki" في البوت، وكل يوم بعد الساعة 6 لوحده.');
+
+function registerTask() {
+  const args = `--headless "${NODE}" "${SCRIPT}" --auto`;
+  ps([
+    `$action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument ${q(args)}`,
+    `$every = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)`,
+    `$logon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME`,
+    `$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew`,
+    `Register-ScheduledTask -TaskName ${q(TASK)} -Action $action -Trigger $every,$logon -Settings $settings -Description 'Deutsch tracker: checks every minute whether to sync Anki' -Force | Out-Null`,
+  ].join('; '));
 }
 
 // 3) desktop shortcut for a manual sync (a problem here must not stop the setup)
@@ -79,20 +70,25 @@ try {
 }
 
 function createShortcut() {
+  // On the desktop and in the Start menu (so Windows search finds it), with Anki's icon.
   // WScript.Shell saves an ASCII name reliably; then rename it to the Arabic name.
-  ps([
-    `$desk = [Environment]::GetFolderPath('Desktop')`,
-    `$tmp = Join-Path $desk 'Anki Sync.lnk'`,
-    `$final = Join-Path $desk 'زامن Anki.lnk'`,
-    `$s = (New-Object -ComObject WScript.Shell).CreateShortcut($tmp)`,
-    `$s.TargetPath = ${q(NODE)}`,
-    `$s.Arguments = ${q(`"${SCRIPT}" --force --pause`)}`,
-    `$s.WorkingDirectory = ${q(DIR)}`,
-    `$s.Description = 'Sync Anki reviews to the Deutsch tracker bot'`,
-    `$s.Save()`,
-    `if (Test-Path -LiteralPath $final) { Remove-Item -LiteralPath $final }`,
-    `Rename-Item -LiteralPath $tmp -NewName 'زامن Anki.lnk'`,
-  ].join('; '));
+  const icon = `${process.env.LOCALAPPDATA}\\Programs\\Anki\\anki.exe,0`;
+  for (const folder of ['Desktop', 'Programs']) {
+    ps([
+      `$folder = [Environment]::GetFolderPath('${folder}')`,
+      `$tmp = Join-Path $folder 'Anki Sync.lnk'`,
+      `$final = Join-Path $folder 'زامن Anki.lnk'`,
+      `$s = (New-Object -ComObject WScript.Shell).CreateShortcut($tmp)`,
+      `$s.TargetPath = ${q(NODE)}`,
+      `$s.Arguments = ${q(`"${SCRIPT}" --force --pause`)}`,
+      `$s.WorkingDirectory = ${q(DIR)}`,
+      `$s.IconLocation = ${q(icon)}`,
+      `$s.Description = 'Sync Anki reviews to the Deutsch tracker bot'`,
+      `$s.Save()`,
+      `if (Test-Path -LiteralPath $final) { Remove-Item -LiteralPath $final }`,
+      `Rename-Item -LiteralPath $tmp -NewName 'زامن Anki.lnk'`,
+    ].join('; '));
+  }
 }
 
 // 4) first sync

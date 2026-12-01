@@ -111,6 +111,7 @@ async function onText(text: string, chatId: string, today: string, deps: Deps): 
     await send(deps, chatId, url ? T.pcLink(url) : T.noDashboardUrl());
     return;
   }
+  if (text === T.BTN.sync || cmd === '/sync') return requestPcSync(deps, chatId);
   if (cmd === '/busuu') return showBusuu(deps, chatId, today);
   if (cmd === '/anki') return showAnki(deps, chatId, today);
   if (cmd === '/book') return showBook(deps, chatId, today);
@@ -229,6 +230,8 @@ async function onCallback(data: string, msgId: number | undefined, chatId: strin
     case 'akx':
       await setPending(deps, 'anki');
       return edit(deps, chatId, msgId, T.typeAnki());
+    case 'aksync':
+      return requestPcSync(deps, chatId);
     // Workbook: bk:<page reached>
     case 'bk': {
       const page = Number(a);
@@ -258,6 +261,20 @@ async function showMinutesPicker(deps: Deps, chatId: string, today: string, code
   if (!src) return;
   const cur = code === 'course' ? T.currentVideo(s) : null;
   return edit(deps, chatId, msgId, T.pickMinutes(src, cur), { reply_markup: T.minutesPicker(code, cur) });
+}
+
+// ---------------------------------------------------------------- "🔄 زامن Anki" from the bot
+// The bot can't reach the PC, so the PC asks every minute (GET /api/anki-request).
+// Pressing the button leaves a request; the PC sees it, syncs, and the result comes back here.
+
+const PC_ONLINE_MS = 3 * 60_000;     // the PC asked within the last 3 minutes
+const PC_NO_ANSWER_MS = 5 * 60_000;  // tell the user if nothing happened after 5 minutes
+
+async function requestPcSync(deps: Deps, chatId: string) {
+  await deps.rpc('set_setting', { p_key: 'anki_sync_request', p_value: { at: deps.now().toISOString(), notified: false } });
+  const seen = await deps.rpc('get_setting', { p_key: 'pc_seen' });
+  const online = typeof seen?.at === 'string' && deps.now().getTime() - Date.parse(seen.at) < PC_ONLINE_MS;
+  await send(deps, chatId, T.syncRequested(online), { reply_markup: T.MAIN_KB });
 }
 
 async function showBusuu(deps: Deps, chatId: string, today: string, editId?: number) {
@@ -370,6 +387,15 @@ async function onTick(req: Request, deps: Deps): Promise<Response> {
   }
 
   const sent: string[] = [];
+
+  // A "🔄 زامن Anki" request nobody answered for 5 minutes: the PC is probably off.
+  const syncReq = await deps.rpc('get_setting', { p_key: 'anki_sync_request' });
+  if (typeof syncReq?.at === 'string' && !syncReq.notified && deps.now().getTime() - Date.parse(syncReq.at) > PC_NO_ANSWER_MS) {
+    await deps.rpc('set_setting', { p_key: 'anki_sync_request', p_value: { ...syncReq, notified: true } });
+    await send(deps, deps.env.ownerChatId, T.pcStillOff()).catch((e) => deps.log('pc off msg failed', errMsg(e)));
+    sent.push('pc_off');
+  }
+
   for (const kind of due) {
     if (!(await deps.rpc('claim_reminder', { p_day: c.date, p_kind: kind }))) continue;
     try {
@@ -453,6 +479,12 @@ async function onApi(req: Request, path: string, deps: Deps): Promise<Response> 
   if (path === '/api/state' && req.method === 'GET') {
     return json(await deps.rpc('dashboard_state', { p_today: today }), 200, headers);
   }
+  if (path === '/api/anki-request' && req.method === 'GET') {
+    // asked every minute by the PC; also tells the bot the PC is on
+    await deps.rpc('set_setting', { p_key: 'pc_seen', p_value: { at: deps.now().toISOString() } });
+    const r = await deps.rpc('get_setting', { p_key: 'anki_sync_request' });
+    return json({ requested: typeof r?.at === 'string', at: r?.at ?? null }, 200, headers);
+  }
   if (req.method !== 'POST') return json({ error: 'method not allowed' }, 405, headers);
 
   const body = await req.json().catch(() => ({}));
@@ -499,11 +531,19 @@ async function onApi(req: Request, path: string, deps: Deps): Promise<Response> 
     const status = { words: st.words, due: st.due, decks: decks.map((d: any) => ({ name: d.name, total: d.total, due: d.due })) };
     const res = await deps.rpc('anki_sync', { p_today: today, p_days: days, p_status: status });
     const newToday = res.today - res.before_today;
-    if (deps.env.ownerChatId && (newToday > 0 || res.new_badges?.length)) {
-      await send(deps, deps.env.ownerChatId, T.ankiSynced(res.stats, newToday, res.new_badges))
+    // a sync answers any pending "🔄 زامن Anki" request; then the result is always reported
+    const pending = await deps.rpc('get_setting', { p_key: 'anki_sync_request' });
+    const requested = typeof pending?.at === 'string';
+    if (requested) await deps.rpc('set_setting', { p_key: 'anki_sync_request', p_value: {} });
+    if (deps.env.ownerChatId && (requested || newToday > 0 || res.new_badges?.length)) {
+      await send(deps, deps.env.ownerChatId, T.ankiSynced(res.stats, newToday, res.new_badges, requested))
         .catch((e) => deps.log('anki sync msg failed', errMsg(e)));
     }
     return json({ ok: true, today: res.today, due: status.due }, 200, headers);
+  } else if (path === '/api/anki-request-sync') {
+    // the "🔄" button on the dashboard
+    await deps.rpc('set_setting', { p_key: 'anki_sync_request', p_value: { at: deps.now().toISOString(), notified: false } });
+    return json({ ok: true }, 200, headers);
   } else if (path === '/api/anki-problem') {
     const kind = String(body.kind ?? '');
     if (!T.ANKI_PROBLEMS[kind]) return json({ error: 'bad input' }, 400, headers);

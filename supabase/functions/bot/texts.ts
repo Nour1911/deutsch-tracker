@@ -42,12 +42,14 @@ export const BTN = {
   next: '▶️ الدرس الجاي',
   progress: '📊 تقدّمي',
   dashboard: '🌐 الداشبورد',
+  sync: '🔄 زامن Anki',
 };
 
 export const MAIN_KB = {
   keyboard: [
     [{ text: BTN.log }, { text: BTN.next }],
     [{ text: BTN.progress }, { text: BTN.dashboard }],
+    [{ text: BTN.sync }],
   ],
   resize_keyboard: true,
   is_persistent: true,
@@ -59,6 +61,7 @@ export const COMMANDS = [
   { command: 'progress', description: 'تقدّمي' },
   { command: 'busuu', description: 'Busuu: الفصل والدروس' },
   { command: 'anki', description: 'Anki: راجعت كام كلمة' },
+  { command: 'sync', description: 'زامن Anki من الكمبيوتر' },
   { command: 'book', description: 'كتاب Menschen: وصلت صفحة كام' },
   { command: 'dashboard', description: 'لينك الداشبورد' },
   { command: 'undo', description: 'امسح آخر تسجيل' },
@@ -329,9 +332,19 @@ export function evening(s: Stats): string {
 
 // ---------------------------------------------------------------- Anki sync from the PC
 
-export function ankiSynced(s: Stats, newToday: number, badges: Badge[]): string {
+export function syncRequested(pcOnline: boolean): string {
+  return pcOnline
+    ? '🔄 بعت للكمبيوتر يزامن Anki… النتيجة هتوصلك هنا خلال دقيقة.'
+    : '🔄 بعت للكمبيوتر يزامن Anki.\n💻 الكمبيوتر شكله مقفول دلوقتي، فهيزامن أول ما تفتحه ويبعتلك النتيجة.';
+}
+
+export const pcStillOff = () =>
+  '💻 الكمبيوتر لسه مارادش على طلب المزامنة (شكله مقفول). أول ما تفتحه هيزامن Anki ويبعتلك.';
+
+export function ankiSynced(s: Stats, newToday: number, badges: Badge[], requested = false): string {
   const lines = [`🧠 <b>Anki اتزامن من الكمبيوتر</b> ✅`];
   if (newToday > 0) lines.push(`النهارده راجعت ${words(s.anki.cards_today)}`);
+  else if (requested) lines.push(`مفيش مراجعات جديدة من آخر مزامنة (النهارده: ${words(s.anki.cards_today)})`);
   if (s.anki.due != null) lines.push(s.anki.due > 0 ? `مستني مراجعة: ${words(s.anki.due)}` : 'مفيش كلمات مستنية مراجعة 🎉');
   if (s.anki.words) lines.push(`عندك ${words(s.anki.words)} في الكروت`);
   return lines.join('\n') + badgesLines(badges);
@@ -454,6 +467,7 @@ export function ankiKb() {
   const nums = ANKI_CHOICES.map((n) => ({ text: String(n), callback_data: `ak:${n}` }));
   return {
     inline_keyboard: [
+      [{ text: '🔄 زامن من الكمبيوتر بدل ما تكتب', callback_data: 'aksync' }],
       nums.slice(0, 3), nums.slice(3),
       [{ text: '✏️ رقم تاني', callback_data: 'akx' }, { text: '↩️ رجوع', callback_data: 'back' }],
     ],

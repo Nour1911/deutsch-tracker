@@ -730,6 +730,53 @@ await test('evening reminder says when the PC did not sync Anki today', async ()
   setNow('2026-12-05T10:00:00Z');
 });
 
+await test('"🔄 زامن Anki" leaves a request; with the PC off, the bot says so', async () => {
+  setNow('2026-12-05T12:00:00Z'); // 14:00 Cairo, outside the reminder windows
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, T.BTN.sync));
+  assert.match(sent(tg)[0].body.text, /الكمبيوتر شكله مقفول/);
+  const r = await rpc('get_setting', { p_key: 'anki_sync_request' });
+  assert.equal(r.at, '2026-12-05T12:00:00.000Z');
+});
+
+await test('the PC asks every minute; then the bot knows it is on', async () => {
+  assert.equal((await api(deps, '/api/anki-request')).status, 401, 'needs the token');
+  const res = await (await api(deps, '/api/anki-request', { token: dashToken })).json();
+  assert.deepEqual(res, { requested: true, at: '2026-12-05T12:00:00.000Z' });
+  tg.calls.length = 0;
+  await postUpdate(deps, cbQuery(OWNER, 'aksync'));
+  assert.match(sent(tg)[0].body.text, /خلال دقيقة/);
+});
+
+await test('the PC sync answers the request and always reports, even with nothing new', async () => {
+  tg.calls.length = 0;
+  await api(deps, '/api/anki-sync', { method: 'POST', token: dashToken, body: ankiBody([{ day: '2026-12-05', cards: 76, seconds: 499 }]) });
+  assert.equal(sent(tg).length, 1);
+  assert.match(sent(tg)[0].body.text, /مفيش مراجعات جديدة من آخر مزامنة \(النهارده: 76 كلمة\)/);
+  const res = await (await api(deps, '/api/anki-request', { token: dashToken })).json();
+  assert.equal(res.requested, false);
+});
+
+await test('no answer for 5 minutes → the 15-minute check says the PC seems off, once', async () => {
+  await postUpdate(deps, textMsg(OWNER, '/sync'));
+  setNow('2026-12-05T12:06:00Z');
+  tg.calls.length = 0;
+  const first = (await (await tick(deps)).json()).sent;
+  assert.deepEqual(first, ['pc_off']);
+  assert.match(sent(tg)[0].body.text, /لسه مارادش/);
+  setNow('2026-12-05T12:21:00Z');
+  assert.deepEqual((await (await tick(deps)).json()).sent, []);
+  await rpc('set_setting', { p_key: 'anki_sync_request', p_value: {} });
+  setNow('2026-12-05T10:00:00Z');
+});
+
+await test('the dashboard 🔄 button leaves the same request', async () => {
+  const res = await api(deps, '/api/anki-request-sync', { method: 'POST', token: dashToken, body: {} });
+  assert.equal(res.status, 200);
+  assert.equal((await (await api(deps, '/api/anki-request', { token: dashToken })).json()).requested, true);
+  await rpc('set_setting', { p_key: 'anki_sync_request', p_value: {} });
+});
+
 await test('a new badge earned from the dashboard is announced on Telegram', async () => {
   tg.calls.length = 0;
   await api(deps, '/api/log', { method: 'POST', token: dashToken, body: { source: 'stories', minutes: 300 } });

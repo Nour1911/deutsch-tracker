@@ -171,6 +171,16 @@ function logCards(n) {
   act('/api/anki', { cards: n }, `✅ اتسجّل ${wordsW(n)}`);
 }
 
+async function requestSync() {
+  try {
+    await call('/api/anki-request-sync', {});
+    toast('🔄 بعت للكمبيوتر يزامن. النتيجة هتوصلك على تليجرام خلال دقيقة لو الجهاز شغال.');
+    setTimeout(load, 75_000); // refresh after the PC had time to answer
+  } catch (e) {
+    toast(e.message || 'حصلت مشكلة، جرّب تاني.');
+  }
+}
+
 function logPage(page) {
   const bk = state.book;
   if (!Number.isInteger(page) || page < 1 || page > bk.pages_total) return toast(`رقم الصفحة لازم يكون من 1 لـ ${bk.pages_total}.`);
@@ -356,6 +366,9 @@ function tasksCard() {
       if (units.anki) notes.push(`النهارده: ${wordsW(units.anki)}`);
       if (a.due != null) notes.push(`مستني مراجعة: ${wordsW(a.due)} · عندك ${wordsW(a.words || 0)}`);
       notes.push(a.synced_at ? `آخر مزامنة من الكمبيوتر: ${syncFmt.format(new Date(a.synced_at))}` : 'لسه مااتربطش بالكمبيوتر');
+      if (a.synced_at) {
+        actions.push(h('button', { type: 'button', onclick: () => requestSync() }, '🔄 زامن'));
+      }
       actions.push(toggleBtn('anki', '+ سجّل'));
       picker = ankiPicker;
     } else if (src.code === 'book' && state.book) {
