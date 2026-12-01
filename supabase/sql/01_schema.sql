@@ -1,5 +1,6 @@
 -- Deutsch tracker: tables, functions and starting data.
--- Run once in Supabase -> SQL Editor. Safe to run again (it does not duplicate data).
+-- Run in Supabase -> SQL Editor. Safe to run again at any time: it never deletes or
+-- duplicates data, and running the newest version upgrades an older database.
 --
 -- Security model:
 --   * Every table has Row Level Security ON and NO policies, and anon/authenticated
@@ -59,15 +60,29 @@ create table if not exists public.activity (
 );
 create index if not exists activity_day_idx on public.activity(day);
 
+-- v2: things counted in lessons (Busuu), cards (Anki) or pages (workbook).
+alter table public.activity add column if not exists units int check (units is null or units between 0 and 5000);
+alter table public.activity add column if not exists unit text check (unit is null or unit in ('lesson', 'card', 'page'));
+alter table public.activity add column if not exists ref int;   -- Busuu chapter, or the workbook page reached
+alter table public.activity add column if not exists estimated boolean not null default false;  -- minutes are an estimate
+
+create table if not exists public.busuu_chapters (
+  chapter       int primary key check (chapter between 1 and 200),
+  lessons_total int not null check (lessons_total between 1 and 50)
+);
+
 create table if not exists public.badge_defs (
   code      text primary key,
   emoji     text not null,
   title_ar  text not null,
-  kind      text not null check (kind in ('days', 'streak', 'hours', 'a1_pct', 'playlist_pct')),
+  kind      text not null,
   threshold numeric not null,
   ref       text,
   sort      int not null
 );
+alter table public.badge_defs drop constraint if exists badge_defs_kind_check;
+alter table public.badge_defs add constraint badge_defs_kind_check
+  check (kind in ('days', 'streak', 'hours', 'a1_pct', 'playlist_pct', 'busuu_pct', 'anki_cards', 'book_pct'));
 
 create table if not exists public.badges_earned (
   code      text primary key references public.badge_defs(code) on delete cascade,
@@ -86,7 +101,7 @@ do $$
 declare t text;
 begin
   foreach t in array array['app_settings', 'sources', 'playlists', 'videos', 'activity',
-                           'badge_defs', 'badges_earned', 'reminders_sent'] loop
+                           'badge_defs', 'badges_earned', 'reminders_sent', 'busuu_chapters'] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('revoke all on table public.%I from anon, authenticated', t);
     execute format('grant all on table public.%I to service_role', t);
@@ -97,6 +112,53 @@ grant usage, select on all sequences in schema public to service_role;
 
 -- ---------------------------------------------------------------- functions
 -- Every function takes the Cairo "today" from the caller, so results are predictable.
+
+-- Where you are in Busuu. Derived from the logged lessons, so deleting an entry
+-- moves you back automatically.
+create or replace function public.busuu_state()
+returns jsonb
+language plpgsql stable
+set search_path = public
+as $$
+declare
+  cfg      jsonb := coalesce((select value from app_settings where key = 'busuu'), '{}'::jsonb);
+  total_ch int   := coalesce((cfg->>'chapters_total')::int, 31);
+  ch       int   := least(coalesce((cfg->>'start_chapter')::int, 1), total_ch);
+  done     int;
+  tot      int;
+begin
+  loop
+    select coalesce(sum(units), 0) into done from activity where source = 'busuu' and unit = 'lesson' and ref = ch;
+    select lessons_total into tot from busuu_chapters where chapter = ch;
+    exit when tot is null or done < tot or ch >= total_ch;
+    ch := ch + 1;
+  end loop;
+  return jsonb_build_object(
+    'chapter',        ch,
+    'chapters_total', total_ch,
+    'lessons_done',   done,
+    'lessons_total',  tot,
+    'finished',       tot is not null and done >= tot and ch >= total_ch,
+    'pct',            round(least(100, ((ch - 1) + case when tot > 0 then least(done, tot)::numeric / tot else 0 end)
+                                       / total_ch * 100), 1));
+end;
+$$;
+
+create or replace function public.book_state()
+returns jsonb
+language sql stable
+set search_path = public
+as $$
+  with cfg as (
+    select coalesce((select (value->>'pages_total')::int from app_settings where key = 'book'), 100) as total
+  )
+  select jsonb_build_object(
+    'page',        (select max(ref) from activity where source = 'book' and unit = 'page'),
+    'pages_total', cfg.total,
+    'pct',         round(coalesce((select max(ref) from activity where source = 'book' and unit = 'page'), 0)::numeric
+                         / cfg.total * 100, 1))
+  from cfg;
+$$;
 
 create or replace function public.stats_core(p_today date)
 returns jsonb
@@ -148,6 +210,18 @@ select jsonb_build_object(
                                          from pl), 0) * 100, 1),
   'badges_earned',     (select count(*) from badges_earned)::int,
   'badges_total',      (select count(*) from badge_defs)::int,
+  'busuu',             busuu_state(),
+  'book',              book_state(),
+  'anki',              jsonb_build_object(
+                         'cards_today', coalesce((select sum(units) from activity where source = 'anki' and unit = 'card' and day = p_today), 0)::int,
+                         'cards_week',  coalesce((select sum(units) from activity where source = 'anki' and unit = 'card' and day between p_today - 6 and p_today), 0)::int,
+                         'cards_total', coalesce((select sum(units) from activity where source = 'anki' and unit = 'card' and day <= p_today), 0)::int),
+  'today_units',       coalesce((select jsonb_object_agg(source, u)
+                                   from (select source, sum(units)::int as u from activity
+                                         where day = p_today and units is not null group by source) x), '{}'::jsonb),
+  'week_units',        coalesce((select jsonb_object_agg(source, u)
+                                   from (select source, sum(units)::int as u from activity
+                                         where day between p_today - 6 and p_today and units is not null group by source) x), '{}'::jsonb),
   'sources',           coalesce((select jsonb_agg(jsonb_build_object(
                                      'code', code, 'name', name_ar, 'emoji', emoji,
                                      'daily_task', daily_task, 'optional', optional) order by sort)
@@ -187,6 +261,9 @@ begin
             when 'playlist_pct' then coalesce((select (p->>'pct')::numeric
                                                from jsonb_array_elements(s->'playlists') p
                                                where p->>'code' = d.ref), 0) >= d.threshold
+            when 'busuu_pct'  then (s->'busuu'->>'pct')::numeric >= d.threshold
+            when 'anki_cards' then (s->'anki'->>'cards_total')::numeric >= d.threshold
+            when 'book_pct'   then (s->'book'->>'pct')::numeric >= d.threshold
             else false
           end
   ), ins as (
@@ -223,6 +300,128 @@ begin
   values (v_day, p_source, p_minutes, p_origin, nullif(trim(p_note), ''))
   returning id into v_id;
   return jsonb_build_object('id', v_id, 'new_badges', check_badges(p_today), 'stats', stats_core(p_today));
+end;
+$$;
+
+create or replace function public.setting_num(p_key text, p_field text, p_default numeric)
+returns numeric
+language sql stable
+set search_path = public
+as $$
+  select coalesce((select (value->>p_field)::numeric from app_settings where key = p_key), p_default);
+$$;
+
+-- Busuu: log finished lessons in the current chapter (time is estimated).
+create or replace function public.busuu_log(p_today date, p_lessons int, p_origin text default 'bot')
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  st   jsonb := busuu_state();
+  ch   int   := (st->>'chapter')::int;
+  done int   := (st->>'lessons_done')::int;
+  tot  int   := (st->>'lessons_total')::int;
+  n    int;
+  v_id bigint;
+begin
+  if tot is null then
+    raise exception 'busuu: the number of lessons in chapter % is not set yet', ch;
+  end if;
+  if (st->>'finished')::boolean then
+    raise exception 'busuu: the course is already finished';
+  end if;
+  n := least(greatest(coalesce(p_lessons, 1), 1), tot - done);
+  insert into activity(day, source, minutes, origin, note, units, unit, ref, estimated)
+  values (p_today, 'busuu',
+          least(600, greatest(1, round(n * setting_num('estimates', 'busuu_lesson_min', 7))))::int,
+          p_origin, format('الفصل %s · %s من %s', ch, done + n, tot), n, 'lesson', ch, true)
+  returning id into v_id;
+  return jsonb_build_object('id', v_id, 'lessons', n, 'chapter', ch, 'chapter_done', done + n >= tot,
+                            'new_badges', check_badges(p_today), 'stats', stats_core(p_today));
+end;
+$$;
+
+-- Busuu: how many lessons the current chapter has (the app shows "0/6" when you open it).
+create or replace function public.busuu_set_total(p_total int)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  ch int := (busuu_state()->>'chapter')::int;
+begin
+  insert into busuu_chapters(chapter, lessons_total) values (ch, p_total)
+  on conflict (chapter) do update set lessons_total = excluded.lessons_total;
+  return busuu_state();
+end;
+$$;
+
+-- Busuu: jump to a chapter (if you moved on outside the bot).
+create or replace function public.busuu_set_chapter(p_chapter int)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  total_ch int := setting_num('busuu', 'chapters_total', 31)::int;
+begin
+  if p_chapter < 1 or p_chapter > total_ch then
+    raise exception 'busuu: chapter must be between 1 and %', total_ch;
+  end if;
+  insert into app_settings(key, value) values ('busuu', jsonb_build_object('start_chapter', p_chapter, 'chapters_total', total_ch))
+  on conflict (key) do update
+    set value = jsonb_set(app_settings.value, '{start_chapter}', to_jsonb(p_chapter)), updated_at = now();
+  return busuu_state();
+end;
+$$;
+
+-- Anki: number of cards (words) reviewed (time is estimated).
+create or replace function public.anki_log(p_today date, p_cards int, p_origin text default 'bot')
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  v_id bigint;
+begin
+  if p_cards < 1 or p_cards > 5000 then
+    raise exception 'anki: cards must be between 1 and 5000';
+  end if;
+  insert into activity(day, source, minutes, origin, note, units, unit, estimated)
+  values (p_today, 'anki',
+          least(600, greatest(1, ceil(p_cards * setting_num('estimates', 'anki_card_sec', 8) / 60.0)))::int,
+          p_origin, format('%s كلمة', p_cards), p_cards, 'card', true)
+  returning id into v_id;
+  return jsonb_build_object('id', v_id, 'cards', p_cards,
+                            'new_badges', check_badges(p_today), 'stats', stats_core(p_today));
+end;
+$$;
+
+-- Workbook: the page you reached (time is estimated from the pages since last time).
+create or replace function public.book_log(p_today date, p_page int, p_origin text default 'bot')
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  bs    jsonb := book_state();
+  total int   := (bs->>'pages_total')::int;
+  prev  int   := (bs->>'page')::int;
+  pages int;
+  v_id  bigint;
+begin
+  if p_page < 1 or p_page > total then
+    raise exception 'book: page must be between 1 and %', total;
+  end if;
+  pages := case when prev is null then 1 else greatest(p_page - prev, 0) end;
+  insert into activity(day, source, minutes, origin, note, units, unit, ref, estimated)
+  values (p_today, 'book',
+          least(600, greatest(1, round(greatest(pages, 1) * setting_num('estimates', 'book_page_min', 10))))::int,
+          p_origin, format('وصلت صفحة %s', p_page), pages, 'page', p_page, true)
+  returning id into v_id;
+  return jsonb_build_object('id', v_id, 'page', p_page, 'pages', pages, 'previous', prev,
+                            'new_badges', check_badges(p_today), 'stats', stats_core(p_today));
 end;
 $$;
 
@@ -280,7 +479,7 @@ begin
   delete from activity where id = a.id;
   return jsonb_build_object(
     'deleted', jsonb_build_object('id', a.id, 'source', a.source, 'minutes', a.minutes,
-                                  'day', a.day, 'note', a.note),
+                                  'day', a.day, 'note', a.note, 'units', a.units, 'unit', a.unit),
     'stats', stats_core(p_today));
 end;
 $$;
@@ -300,11 +499,16 @@ select stats_core(p_today) || jsonb_build_object(
                 'day', d::date,
                 'by_source', coalesce((select jsonb_object_agg(source, m)
                                        from (select source, sum(minutes)::int as m from activity a
-                                             where a.day = d::date group by source) x), '{}'::jsonb))
+                                             where a.day = d::date group by source) x), '{}'::jsonb),
+                'units', coalesce((select jsonb_object_agg(source, u)
+                                   from (select source, sum(units)::int as u from activity a
+                                         where a.day = d::date and a.units is not null group by source) x), '{}'::jsonb),
+                'estimated', coalesce((select jsonb_agg(distinct source) from activity a
+                                       where a.day = d::date and a.estimated), '[]'::jsonb))
               order by d)
             from generate_series((p_today - 27)::timestamp, p_today::timestamp, interval '1 day') d),
   'recent', coalesce((select jsonb_agg(to_jsonb(r) order by r.id desc)
-                      from (select id, day, source, minutes, note, origin
+                      from (select id, day, source, minutes, note, origin, units, unit, ref, estimated
                             from activity order by id desc limit 15) r), '[]'::jsonb),
   'badges', coalesce((select jsonb_agg(jsonb_build_object(
                 'code', d.code, 'emoji', d.emoji, 'title', d.title_ar, 'earned_at', e.earned_at)
@@ -358,7 +562,9 @@ begin
     from pg_proc p join pg_namespace n on n.oid = p.pronamespace
     where n.nspname = 'public'
       and p.proname in ('stats_core', 'check_badges', 'log_activity', 'set_video_done', 'undo_activity',
-                        'dashboard_state', 'claim_reminder', 'release_reminder', 'get_setting', 'set_setting')
+                        'dashboard_state', 'claim_reminder', 'release_reminder', 'get_setting', 'set_setting',
+                        'busuu_state', 'book_state', 'setting_num', 'busuu_log', 'busuu_set_total',
+                        'busuu_set_chapter', 'anki_log', 'book_log')
   loop
     execute format('revoke all on function %s from public, anon, authenticated', f.sig);
     execute format('grant execute on function %s to service_role', f.sig);
@@ -437,14 +643,27 @@ insert into public.badge_defs (code, emoji, title_ar, kind, threshold, ref, sort
   ('a1_75',       '🥇', 'تلات تربع A1',              'a1_pct',       75, null, 13),
   ('a1_100',      '🎉', 'خلصت مستوى A1',             'a1_pct',      100, null, 14),
   ('a11_half',    '📺', 'نص كورس A1.1',              'playlist_pct', 50, 'a1.1', 15),
-  ('a11_done',    '🏅', 'خلصت كورس A1.1',            'playlist_pct', 100, 'a1.1', 16)
+  ('a11_done',    '🏅', 'خلصت كورس A1.1',            'playlist_pct', 100, 'a1.1', 16),
+  ('busuu_50',    '📱', 'نص Busuu A1',               'busuu_pct',    50, null, 17),
+  ('busuu_75',    '📱', 'تلات تربع Busuu A1',         'busuu_pct',    75, null, 18),
+  ('busuu_100',   '🏆', 'خلصت Busuu A1',             'busuu_pct',   100, null, 19),
+  ('anki_500',    '🧠', '500 كلمة في Anki',          'anki_cards',  500, null, 20),
+  ('anki_1000',   '🧠', '1000 كلمة في Anki',         'anki_cards', 1000, null, 21),
+  ('anki_2500',   '🧠', '2500 كلمة في Anki',         'anki_cards', 2500, null, 22),
+  ('book_25',     '📘', 'ربع كتاب التمارين',          'book_pct',     25, null, 23),
+  ('book_50',     '📘', 'نص كتاب التمارين',           'book_pct',     50, null, 24),
+  ('book_100',    '📘', 'خلصت كتاب التمارين',         'book_pct',    100, null, 25)
 on conflict (code) do update set
   emoji = excluded.emoji, title_ar = excluded.title_ar, kind = excluded.kind,
   threshold = excluded.threshold, ref = excluded.ref, sort = excluded.sort;
 
 insert into public.app_settings (key, value) values
   ('reminder_times',    '{"morning": "10:00", "evening": "18:30"}'::jsonb),
-  ('weekly_report_day', '"Fri"'::jsonb)
+  ('weekly_report_day', '"Fri"'::jsonb),
+  ('busuu',             '{"start_chapter": 23, "chapters_total": 31}'::jsonb),
+  ('book',              '{"pages_total": 100}'::jsonb),
+  -- rough time per unit, used only for the minutes totals and the chart (shown with ≈)
+  ('estimates',         '{"busuu_lesson_min": 7, "anki_card_sec": 8, "book_page_min": 10}'::jsonb)
 on conflict (key) do nothing;
 
 -- Starting point (runs only once): videos 1-19 were watched before tracking started.

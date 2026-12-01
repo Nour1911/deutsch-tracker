@@ -2,11 +2,13 @@
 // Usage: npm test
 
 import assert from 'node:assert/strict';
+import { execSync } from 'node:child_process';
+import { PGlite } from '@electric-sql/pglite';
 import { handle, routePath, webhookSecret } from '../supabase/functions/bot/app.ts';
 import { telegramClient } from '../supabase/functions/bot/telegram.ts';
 import * as T from '../supabase/functions/bot/texts.ts';
 import { cairoNow, parseMinutes } from '../supabase/functions/bot/util.ts';
-import { api, cbQuery, createDb, makeDeps, postUpdate, readSchema, textMsg, tick } from './harness.mjs';
+import { api, cbQuery, createDb, makeDeps, makeRpc, postUpdate, readSchema, textMsg, tick } from './harness.mjs';
 
 let passed = 0;
 const failures = [];
@@ -115,9 +117,16 @@ await test('starting point: 19 of 33 videos, A1 = 28.8%, next is Lektion 7 Teil 
   assert.equal(s.total_minutes, 0);
 });
 
-await test('starting badges are given silently (quarter of A1, half of A1.1)', async () => {
+await test('starting badges are given silently (quarter of A1, half of A1.1, half of Busuu)', async () => {
   const got = (await rows(pg, 'select code from badges_earned order by code')).map((r) => r.code);
-  assert.deepEqual(got, ['a11_half', 'a1_25']);
+  assert.deepEqual(got, ['a11_half', 'a1_25', 'busuu_50']);
+});
+
+await test('Busuu starts at chapter 23 of 31 (71%), lesson count not known yet', async () => {
+  const s = await rpc('stats_core', { p_today: '2026-12-01' });
+  assert.deepEqual(s.busuu, { chapter: 23, chapters_total: 31, lessons_done: 0, lessons_total: null, finished: false, pct: 71 });
+  assert.deepEqual(s.book, { page: null, pages_total: 100, pct: 0 });
+  assert.deepEqual(s.anki, { cards_today: 0, cards_week: 0, cards_total: 0 });
 });
 
 await test('public roles cannot read tables or call functions', async () => {
@@ -132,6 +141,28 @@ await test('public roles cannot read tables or call functions', async () => {
       await pg.exec('reset role');
     }
   }
+});
+
+await test('upgrading the first published database (v1) keeps its data', async () => {
+  let v1;
+  try {
+    v1 = execSync('git show b7594ee:supabase/sql/01_schema.sql', { cwd: new URL('../', import.meta.url), encoding: 'utf8' });
+  } catch {
+    console.log('      (skipped: git history not available)');
+    return;
+  }
+  const old = new PGlite();
+  await old.exec(`create role anon; create role authenticated; create role service_role;`);
+  await old.exec(v1);
+  await old.exec(`insert into activity(day, source, minutes, origin) values ('2026-12-01', 'busuu', 15, 'bot')`);
+  await old.exec(await readSchema());
+  const oldRpc = makeRpc(old);
+  const s = await oldRpc('stats_core', { p_today: '2026-12-01' });
+  assert.equal(s.total_minutes, 15, 'old entries are still counted');
+  assert.equal(s.busuu.chapter, 23);
+  const r = await oldRpc('anki_log', { p_today: '2026-12-01', p_cards: 40 });
+  assert.equal(r.stats.anki.cards_today, 40);
+  await old.close();
 });
 
 await test('every table has row level security on', async () => {
@@ -181,26 +212,35 @@ await test('/start shows the welcome and the main keyboard with your reminder ti
   assert.deepEqual(m.reply_markup, T.MAIN_KB);
 });
 
-await test('log flow: source → minutes → saved', async () => {
+await test('log flow (minutes): source → minutes → saved', async () => {
   tg.calls.length = 0;
   await postUpdate(deps, textMsg(OWNER, T.BTN.log));
   const picker = sent(tg)[0].body.reply_markup.inline_keyboard.flat();
   assert.equal(picker.length, 5);
-  assert.ok(picker.some((b) => b.callback_data === 'src:busuu'));
+  assert.ok(picker.some((b) => b.callback_data === 'src:stories'));
 
-  await postUpdate(deps, cbQuery(OWNER, 'src:busuu'));
+  await postUpdate(deps, cbQuery(OWNER, 'src:stories'));
   const ed = sent(tg, 'editMessageText').at(-1).body;
-  assert.match(ed.text, /Busuu/);
+  assert.match(ed.text, /قصص وفيديوهات/);
   const btns = ed.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
-  assert.ok(btns.includes('min:busuu:30'));
+  assert.ok(btns.includes('min:stories:30'));
   assert.ok(sent(tg, 'answerCallbackQuery').length >= 1, 'callback is acknowledged');
 
-  await postUpdate(deps, cbQuery(OWNER, 'min:busuu:30'));
+  await postUpdate(deps, cbQuery(OWNER, 'min:stories:30'));
   const done = sent(tg, 'editMessageText').at(-1).body.text;
-  assert.match(done, /اتسجّل: 📱 Busuu — 30 دقيقة/);
+  assert.match(done, /اتسجّل: 📖 قصص وفيديوهات — 30 دقيقة/);
   assert.match(done, /أول يوم مذاكرة/, 'first-day badge is announced');
   const a = await rows(pg, `select day::text, source, minutes, origin from activity`);
-  assert.deepEqual(a, [{ day: '2026-12-01', source: 'busuu', minutes: 30, origin: 'bot' }]);
+  assert.deepEqual(a, [{ day: '2026-12-01', source: 'stories', minutes: 30, origin: 'bot' }]);
+});
+
+await test('Busuu, Anki and the book are not logged in minutes', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, cbQuery(OWNER, 'min:busuu:30'));
+  await postUpdate(deps, cbQuery(OWNER, 'minx:anki'));
+  assert.equal(tg.calls.filter((c) => c.method !== 'answerCallbackQuery').length, 0);
+  const [{ n }] = await rows(pg, `select count(*)::int as n from activity where source in ('busuu', 'anki', 'book')`);
+  assert.equal(n, 0);
 });
 
 await test('next video card links the right YouTube video', async () => {
@@ -236,10 +276,10 @@ await test('pressing ✅ twice does not count the video twice', async () => {
 
 await test('typed minutes ("٢٠") after "رقم تاني"', async () => {
   tg.calls.length = 0;
-  await postUpdate(deps, cbQuery(OWNER, 'minx:anki'));
+  await postUpdate(deps, cbQuery(OWNER, 'minx:stories'));
   assert.match(lastText(tg), /اكتب عدد الدقايق/);
   await postUpdate(deps, textMsg(OWNER, '٢٠'));
-  assert.match(lastText(tg), /Anki — 20 دقيقة/);
+  assert.match(lastText(tg), /قصص وفيديوهات — 20 دقيقة/);
   const pending = await rpc('get_setting', { p_key: 'pending_log' });
   assert.deepEqual(pending, {});
 });
@@ -253,7 +293,7 @@ await test('a number without a pending choice is not logged', async () => {
 });
 
 await test('a pending choice expires after 30 minutes', async () => {
-  await postUpdate(deps, cbQuery(OWNER, 'minx:busuu'));
+  await postUpdate(deps, cbQuery(OWNER, 'minx:stories'));
   setNow('2026-12-01T08:31:00Z');
   tg.calls.length = 0;
   await postUpdate(deps, textMsg(OWNER, '15'));
@@ -262,7 +302,7 @@ await test('a pending choice expires after 30 minutes', async () => {
 });
 
 await test('out-of-range minutes are refused', async () => {
-  await postUpdate(deps, cbQuery(OWNER, 'minx:busuu'));
+  await postUpdate(deps, cbQuery(OWNER, 'minx:stories'));
   tg.calls.length = 0;
   await postUpdate(deps, textMsg(OWNER, '700'));
   assert.match(lastText(tg), /من 1 لـ 600/);
@@ -282,9 +322,9 @@ await test('/progress summary', async () => {
 await test('/undo removes the last entry', async () => {
   tg.calls.length = 0;
   await postUpdate(deps, textMsg(OWNER, '/undo'));
-  assert.match(lastText(tg), /اتمسح: 🧠 Anki — 20 دقيقة/);
-  const a = await rows(pg, `select source from activity where source = 'anki'`);
-  assert.equal(a.length, 0);
+  assert.match(lastText(tg), /اتمسح: 📖 قصص وفيديوهات — 20 دقيقة/);
+  const a = await rows(pg, `select minutes from activity where source = 'stories'`);
+  assert.deepEqual(a, [{ minutes: 30 }]);
 });
 
 let dashToken = '';
@@ -327,6 +367,146 @@ await test('week totals compare with the previous 7 days', async () => {
 });
 
 // --------------------------------------------------------------------------
+section('Busuu (chapters & lessons)');
+
+const kbData = (tg) => {
+  const m = tg.calls.filter((c) => c.method === 'sendMessage' || c.method === 'editMessageText').at(-1);
+  return (m?.body.reply_markup?.inline_keyboard ?? []).flat().map((b) => b.callback_data ?? b.url);
+};
+
+await test('/busuu first asks how many lessons chapter 23 has', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, '/busuu'));
+  assert.match(lastText(tg), /الفصل 23 من 31/);
+  assert.match(lastText(tg), /فيه كام درس/);
+  assert.ok(kbData(tg).includes('bt:23:6'));
+  assert.ok(kbData(tg).includes('bch'));
+});
+
+await test('set 6 lessons → lesson buttons for chapter 23', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, cbQuery(OWNER, 'bt:23:6'));
+  assert.match(lastText(tg), /خلصت 0 من 6/);
+  assert.deepEqual(kbData(tg).filter((d) => d.startsWith('bl:')), ['bl:23:1', 'bl:23:2', 'bl:23:3', 'bl:23:6']);
+});
+
+await test('2 lessons → saved with estimated time, 2 of 6', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, cbQuery(OWNER, 'bl:23:2'));
+  const t = lastText(tg);
+  assert.match(t, /اتسجّل: 📱 Busuu — درسين/);
+  assert.match(t, /الفصل 23: 2 من 6/);
+  const a = await rows(pg, `select units, unit, ref, minutes, estimated from activity where source = 'busuu'`);
+  assert.deepEqual(a, [{ units: 2, unit: 'lesson', ref: 23, minutes: 14, estimated: true }]);
+});
+
+await test('finishing the chapter moves to 24 and asks its lesson count', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, cbQuery(OWNER, 'bl:23:6'));
+  const t = lastText(tg);
+  assert.match(t, /اتسجّل: 📱 Busuu — 4 دروس/, 'capped at the 4 lessons left');
+  assert.match(t, /خلصت الفصل 23/);
+  assert.match(t, /الفصل 24 فيه كام درس/);
+  assert.ok(kbData(tg).includes('bt:24:5'));
+  const s = await rpc('stats_core', { p_today: '2026-12-01' });
+  assert.equal(s.busuu.chapter, 24);
+  assert.equal(s.busuu.pct, 74.2); // 23 of 31 chapters
+});
+
+await test('an old button from chapter 23 does not log anything', async () => {
+  tg.calls.length = 0;
+  const before = (await rows(pg, `select count(*)::int as n from activity where source = 'busuu'`))[0].n;
+  await postUpdate(deps, cbQuery(OWNER, 'bl:23:1'));
+  assert.match(lastText(tg), /الفصل 24/);
+  assert.equal((await rows(pg, `select count(*)::int as n from activity where source = 'busuu'`))[0].n, before);
+});
+
+await test('/undo goes back to chapter 23 with 2 of 6', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, '/undo'));
+  assert.match(lastText(tg), /اتمسح: 📱 Busuu — 4 دروس/);
+  const s = await rpc('stats_core', { p_today: '2026-12-01' });
+  assert.equal(s.busuu.chapter, 23);
+  assert.equal(s.busuu.lessons_done, 2);
+});
+
+await test('"أنا في فصل تاني" + typed chapter number', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, cbQuery(OWNER, 'bch'));
+  assert.match(lastText(tg), /اكتب رقم الفصل/);
+  await postUpdate(deps, textMsg(OWNER, '40'));
+  assert.match(lastText(tg), /من 1 لـ 31/);
+  await postUpdate(deps, textMsg(OWNER, '23'));
+  assert.match(lastText(tg), /الفصل 23 من 31/);
+  assert.match(lastText(tg), /خلصت 2 من 6/);
+});
+
+section('Anki (cards)');
+
+await test('/anki → 50 words, time estimated at 8 seconds a card', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, '/anki'));
+  assert.match(lastText(tg), /راجعت كام كلمة/);
+  assert.ok(kbData(tg).includes('ak:50'));
+  await postUpdate(deps, cbQuery(OWNER, 'ak:50'));
+  assert.match(lastText(tg), /اتسجّل: 🧠 Anki — 50 كلمة/);
+  const a = await rows(pg, `select units, unit, minutes from activity where source = 'anki' and day = '2026-12-01'`);
+  assert.deepEqual(a, [{ units: 50, unit: 'card', minutes: 7 }]);
+});
+
+await test('typed number of words', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, cbQuery(OWNER, 'akx'));
+  await postUpdate(deps, textMsg(OWNER, '120'));
+  const t = lastText(tg);
+  assert.match(t, /Anki — 120 كلمة/);
+  assert.match(t, /النهارده: 170 كلمة/);
+});
+
+section('Workbook (pages)');
+
+await test('/book with no page yet → typed page 30', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, '/book'));
+  assert.match(lastText(tg), /اكتب رقم الصفحة/);
+  await postUpdate(deps, textMsg(OWNER, '30'));
+  assert.match(lastText(tg), /وصلت صفحة 30/);
+  assert.match(lastText(tg), /صفحة 30 من 100/);
+});
+
+await test('+2 button → page 32, counts 2 pages', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, '/book'));
+  assert.ok(kbData(tg).includes('bk:32'));
+  await postUpdate(deps, cbQuery(OWNER, 'bk:32'));
+  assert.match(lastText(tg), /وصلت صفحة 32 \(\+صفحتين\)/);
+  const a = await rows(pg, `select units, ref, minutes from activity where source = 'book' order by id`);
+  assert.deepEqual(a, [{ units: 1, ref: 30, minutes: 10 }, { units: 2, ref: 32, minutes: 20 }]);
+});
+
+await test('same page again or page 150 is refused', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, '/book'));
+  await postUpdate(deps, textMsg(OWNER, '32'));
+  assert.match(lastText(tg), /متسجّلة قبل كده/);
+  await postUpdate(deps, textMsg(OWNER, '/book'));
+  await postUpdate(deps, textMsg(OWNER, '150'));
+  assert.match(lastText(tg), /من 1 لـ 100/);
+  const [{ n }] = await rows(pg, `select count(*)::int as n from activity where source = 'book'`);
+  assert.equal(n, 2);
+  await rpc('set_setting', { p_key: 'pending_log', p_value: {} });
+});
+
+await test('/progress shows Busuu, the book and Anki', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, '/progress'));
+  const t = lastText(tg);
+  assert.match(t, /Busuu A1: .* 72% — الفصل 23 من 31 \(2\/6\)/);
+  assert.match(t, /كتاب Menschen: .* 32% — صفحة 32 من 100/);
+  assert.match(t, /Anki: آخر 7 أيام 170 كلمة/);
+});
+
+// --------------------------------------------------------------------------
 section('Reminders (cron tick)');
 
 await test('wrong cron secret is rejected', async () => {
@@ -361,6 +541,7 @@ await test('18:30 Cairo on Friday: evening + weekly report', async () => {
   assert.match(sent(tg)[0].body.text, /Guten Abend/);
   assert.match(sent(tg)[0].body.text, /لسه مفيش مذاكرة/);
   assert.match(sent(tg)[1].body.text, /تقرير الأسبوع/);
+  assert.match(sent(tg)[1].body.text, /📱 درسين Busuu · 🧠 170 كلمة Anki · 📘 3 صفحات/);
   assert.ok(sent(tg)[1].body.reply_markup.inline_keyboard[0][0].url.includes('#api='));
 });
 
@@ -414,7 +595,9 @@ await test('state has everything the page needs', async () => {
   assert.equal(s.videos.length, 33);
   assert.equal(s.daily.length, 28);
   assert.equal(s.daily.at(-1).day, '2026-12-05');
-  assert.equal(s.badges.length, 16);
+  assert.equal(s.badges.length, 25);
+  assert.ok(s.recent.some((r) => r.unit === 'card' && r.estimated === true), 'recent entries carry units');
+  assert.ok(s.daily.at(-5).units.anki === 170, 'daily units for the chart tooltip (12-01)');
   assert.ok(s.recent.length > 0);
   assert.equal(s.sources.length, 5);
 });
@@ -424,8 +607,8 @@ await test('log from the dashboard', async () => {
   assert.equal(res.status, 200);
   const s = await res.json();
   assert.ok(s.today_sources.includes('stories'));
-  const a = await rows(pg, `select origin from activity where source = 'stories'`);
-  assert.deepEqual(a, [{ origin: 'dashboard' }]);
+  const a = await rows(pg, `select minutes from activity where source = 'stories' and origin = 'dashboard'`);
+  assert.deepEqual(a, [{ minutes: 15 }]);
 });
 
 await test('bad input is refused', async () => {
@@ -446,14 +629,32 @@ await test('tick a video on and off from the dashboard', async () => {
 });
 
 await test('delete one entry from the dashboard', async () => {
-  const [{ id }] = await rows(pg, `select id from activity where source = 'stories'`);
+  const [{ id }] = await rows(pg, `select id from activity where source = 'stories' and origin = 'dashboard'`);
   const s = await (await api(deps, '/api/undo', { method: 'POST', token: dashToken, body: { id } })).json();
   assert.ok(!s.today_sources.includes('stories'));
 });
 
+await test('Busuu, Anki and book from the dashboard', async () => {
+  const post = (path, body) => api(deps, path, { method: 'POST', token: dashToken, body });
+  assert.equal((await post('/api/log', { source: 'busuu', minutes: 10 })).status, 400, 'Busuu is not in minutes');
+  assert.equal((await post('/api/busuu', { chapter: 22, lessons: 1 })).status, 409, 'stale chapter');
+  let s = await (await post('/api/busuu', { chapter: 23, lessons: 1 })).json();
+  assert.equal(s.busuu.lessons_done, 3);
+  s = await (await post('/api/busuu', { chapter: 23, total: 7 })).json();
+  assert.equal(s.busuu.lessons_total, 7);
+  assert.equal((await post('/api/busuu', { set_chapter: 40 })).status, 400);
+  s = await (await post('/api/anki', { cards: 30 })).json();
+  assert.equal(s.anki.cards_today, 30);
+  assert.equal((await post('/api/anki', { cards: 0 })).status, 400);
+  s = await (await post('/api/book', { page: 35 })).json();
+  assert.equal(s.book.page, 35);
+  assert.equal((await post('/api/book', { page: 35 })).status, 400, 'same page twice');
+  assert.equal((await post('/api/book', { page: 101 })).status, 400);
+});
+
 await test('a new badge earned from the dashboard is announced on Telegram', async () => {
   tg.calls.length = 0;
-  await api(deps, '/api/log', { method: 'POST', token: dashToken, body: { source: 'book', minutes: 300 } });
+  await api(deps, '/api/log', { method: 'POST', token: dashToken, body: { source: 'stories', minutes: 300 } });
   assert.match(sent(tg).at(-1).body.text, /مبروك/);
   assert.match(sent(tg).at(-1).body.text, /5 ساعات مذاكرة/);
 });

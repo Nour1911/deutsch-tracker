@@ -6,11 +6,19 @@ export type Playlist = {
   code: string; title: string; list_id: string; done: number; total: number; pct: number;
   remaining_minutes: number; next: NextVideo | null;
 };
+export type Busuu = {
+  chapter: number; chapters_total: number; lessons_done: number; lessons_total: number | null;
+  finished: boolean; pct: number;
+};
+export type Book = { page: number | null; pages_total: number; pct: number };
+export type Anki = { cards_today: number; cards_week: number; cards_total: number };
 export type Stats = {
   today: string; streak: number; best_streak: number; total_minutes: number; total_days: number;
   today_minutes: number; week_minutes: number; week_days: number; prev_week_minutes: number;
   today_sources: string[]; minutes_by_source: Record<string, number>; a1_pct: number;
   badges_earned: number; badges_total: number; sources: Source[]; playlists: Playlist[];
+  busuu: Busuu; book: Book; anki: Anki;
+  today_units: Record<string, number>; week_units: Record<string, number>;
 };
 export type Badge = { code: string; emoji: string; title: string };
 /** The next video to watch, with its playlist. */
@@ -36,6 +44,9 @@ export const COMMANDS = [
   { command: 'log', description: 'سجّل مذاكرة' },
   { command: 'next', description: 'الدرس الجاي في الكورس' },
   { command: 'progress', description: 'تقدّمي' },
+  { command: 'busuu', description: 'Busuu: الفصل والدروس' },
+  { command: 'anki', description: 'Anki: راجعت كام كلمة' },
+  { command: 'book', description: 'كتاب Menschen: وصلت صفحة كام' },
   { command: 'dashboard', description: 'لينك الداشبورد' },
   { command: 'undo', description: 'امسح آخر تسجيل' },
   { command: 'newlink', description: 'لينك داشبورد جديد (القديم يبطل)' },
@@ -43,6 +54,9 @@ export const COMMANDS = [
 ];
 
 export const MINUTE_CHOICES = [10, 15, 20, 30, 45, 60];
+export const ANKI_CHOICES = [10, 20, 30, 50, 80, 100];
+/** Sources logged in minutes. Busuu = lessons, Anki = cards, book = pages. */
+export const MINUTE_SOURCES = ['course', 'stories'];
 
 // ---------------------------------------------------------------- helpers
 
@@ -67,6 +81,9 @@ function plural(n: number, one: string, two: string, few: string, many: string):
 }
 
 export const days = (n: number) => plural(n, 'يوم', 'يومين', 'أيام', 'يوم');
+export const lessons = (n: number) => plural(n, 'درس', 'درسين', 'دروس', 'درس');
+export const words = (n: number) => plural(n, 'كلمة', 'كلمتين', 'كلمات', 'كلمة');
+export const pages = (n: number) => plural(n, 'صفحة', 'صفحتين', 'صفحات', 'صفحة');
 
 export function fmtMin(total: number): string {
   const m = Math.max(0, Math.round(total));
@@ -120,6 +137,14 @@ function taskLines(s: Stats, cur: Current | null): string {
       if (src.code === 'course' && cur) {
         return `${mark} ${src.emoji} ${iso(cur.label)} (${fmtMin(cur.minutes)})`;
       }
+      if (src.code === 'busuu' && !s.busuu.finished) {
+        const b = s.busuu;
+        const part = b.lessons_total ? ` (${b.lessons_done}/${b.lessons_total})` : '';
+        return `${mark} ${src.emoji} ${iso(src.name)} — الفصل ${b.chapter}${part}`;
+      }
+      if (src.code === 'anki' && s.anki.cards_today > 0) {
+        return `${mark} ${src.emoji} ${iso(src.name)} (${words(s.anki.cards_today)})`;
+      }
       return `${mark} ${src.emoji} ${iso(src.name)}${src.optional ? ' (لو فاضي)' : ''}`;
     })
     .join('\n');
@@ -133,7 +158,7 @@ export function welcome(times: { morning: string; evening: string }): string {
     '',
     'أنا هنا عشان:',
     `• أفكّرك كل يوم الساعة ${esc(times.morning)} الصبح و${esc(times.evening)} بالليل`,
-    '• أسجّل مذاكرتك: الكورس، Busuu، Anki، القصص',
+    '• أسجّل مذاكرتك: فيديوهات الكورس، دروس Busuu، كلمات Anki، صفحات كتاب Menschen، والقصص',
     '• أوريك تقدّمك وسلسلة أيامك 🔥',
     '',
     'استخدم الزراير اللي تحت 👇',
@@ -240,6 +265,7 @@ export function progress(s: Stats): string {
     const left = pl.total - pl.done;
     if (left > 0) lines.push(`     فاضل ${left} فيديو (حوالي ${fmtMin(pl.remaining_minutes)})`);
   }
+  lines.push('', ...trackLines(s));
   lines.push(
     '',
     `🔥 السلسلة: ${streakLine(s.streak)} (أحسن سلسلة: ${streakLine(s.best_streak)})`,
@@ -292,9 +318,159 @@ export function weekly(s: Stats): string {
     else if (diff < 0) lines.push(`⬇️ أقل من الأسبوع اللي فات بـ ${fmtMin(-diff)}`);
     else lines.push('➖ زي الأسبوع اللي فات بالظبط');
   }
+  const wk = s.week_units;
+  const parts = [];
+  if (wk.busuu) parts.push(`📱 ${lessons(wk.busuu)} Busuu`);
+  if (wk.anki) parts.push(`🧠 ${words(wk.anki)} Anki`);
+  if (wk.book) parts.push(`📘 ${pages(wk.book)}`);
+  if (parts.length) lines.push(parts.join(' · '));
   if (pl) lines.push(`📺 ${iso(pl.title)}: ${pl.done}/${pl.total}`);
   lines.push(`🇩🇪 A1: ${s.a1_pct}%`, `🔥 السلسلة: ${streakLine(s.streak)}`, '', cheer(s.week_minutes));
   return lines.join('\n');
+}
+
+/** One line each for Busuu, the workbook and Anki. */
+function trackLines(s: Stats): string[] {
+  const b = s.busuu;
+  const busuu = b.finished
+    ? `📱 Busuu A1: ${bar(100)} 100% 🏆`
+    : `📱 Busuu A1: ${bar(b.pct)} ${b.pct}% — الفصل ${b.chapter} من ${b.chapters_total}` +
+      (b.lessons_total ? ` (${b.lessons_done}/${b.lessons_total})` : '');
+  const bk = s.book;
+  const book = bk.page == null
+    ? '📘 كتاب Menschen: لسه ماسجّلتش صفحة'
+    : `📘 كتاب Menschen: ${bar(bk.pct)} ${bk.pct}% — صفحة ${bk.page} من ${bk.pages_total}`;
+  const anki = `🧠 Anki: آخر 7 أيام ${words(s.anki.cards_week)} · من الأول ${words(s.anki.cards_total)}`;
+  return [busuu, book, anki];
+}
+
+// ---------------------------------------------------------------- Busuu (chapters & lessons)
+
+export function busuuPanel(b: Busuu): string {
+  if (b.finished) return '🏆 خلصت Busuu A1 كله! <b>Glückwunsch!</b>';
+  const head = `📱 <b>Busuu</b> — الفصل ${b.chapter} من ${b.chapters_total}`;
+  if (b.lessons_total == null) {
+    return `${head}\n\nالفصل ده فيه كام درس؟\n(افتحه في Busuu، هتلاقي مكتوب «اكتمل الدرس 0/…»)`;
+  }
+  return [
+    head,
+    `خلصت ${b.lessons_done} من ${b.lessons_total} — ${bar((b.lessons_done / b.lessons_total) * 100)}`,
+    '',
+    'خلصت كام درس دلوقتي؟',
+  ].join('\n');
+}
+
+export function busuuKb(b: Busuu) {
+  const back = { text: '↩️ رجوع', callback_data: 'back' };
+  const change = { text: '✏️ أنا في فصل تاني', callback_data: 'bch' };
+  if (b.finished) return { inline_keyboard: [[back]] };
+  if (b.lessons_total == null) {
+    const nums = [3, 4, 5, 6, 7, 8, 9, 10].map((n) => ({ text: String(n), callback_data: `bt:${b.chapter}:${n}` }));
+    return { inline_keyboard: [nums.slice(0, 4), nums.slice(4), [change, back]] };
+  }
+  const left = b.lessons_total - b.lessons_done;
+  const rows = [];
+  const few = [1, 2, 3].filter((n) => n < left)
+    .map((n) => ({ text: n === 1 ? '✅ درس' : lessons(n), callback_data: `bl:${b.chapter}:${n}` }));
+  if (few.length) rows.push(few);
+  rows.push([{ text: `🏁 خلصت الفصل (${lessons(left)})`, callback_data: `bl:${b.chapter}:${left}` }]);
+  rows.push([change, back]);
+  return { inline_keyboard: rows };
+}
+
+export function busuuLogged(n: number, chapter: number, chapterDone: boolean, s: Stats, badges: Badge[]): string {
+  const b = s.busuu;
+  const lines = [`✅ اتسجّل: 📱 Busuu — ${lessons(n)}`];
+  if (chapterDone) lines.push(`🎉 خلصت الفصل ${chapter}!`);
+  else lines.push(`الفصل ${chapter}: ${b.lessons_done} من ${b.lessons_total}`);
+  lines.push('', `📱 Busuu A1: ${bar(b.pct)} ${b.pct}%`, `🔥 السلسلة: ${streakLine(s.streak)}`, cheer(s.total_minutes));
+  if (chapterDone && b.finished) lines.push('', busuuPanel(b));
+  else if (chapterDone && b.lessons_total == null) lines.push('', `📱 الفصل ${b.chapter} فيه كام درس؟`);
+  return lines.join('\n') + badgesLines(badges);
+}
+
+export const typeBusuuChapter = (b: Busuu) =>
+  `📱 <b>Busuu</b>\n✏️ اكتب رقم الفصل اللي إنت فيه دلوقتي (من 1 لـ ${b.chapters_total})`;
+
+// ---------------------------------------------------------------- Anki (cards)
+
+export function ankiPanel(s: Stats): string {
+  const today = s.anki.cards_today ? `\n(النهارده لحد دلوقتي: ${words(s.anki.cards_today)})` : '';
+  return `🧠 <b>Anki</b>\nراجعت كام كلمة؟${today}`;
+}
+
+export function ankiKb() {
+  const nums = ANKI_CHOICES.map((n) => ({ text: String(n), callback_data: `ak:${n}` }));
+  return {
+    inline_keyboard: [
+      nums.slice(0, 3), nums.slice(3),
+      [{ text: '✏️ رقم تاني', callback_data: 'akx' }, { text: '↩️ رجوع', callback_data: 'back' }],
+    ],
+  };
+}
+
+export const typeAnki = () => '🧠 <b>Anki</b>\n✏️ اكتب عدد الكلمات اللي راجعتها';
+
+export function ankiLogged(cards: number, s: Stats, badges: Badge[]): string {
+  return [
+    `✅ اتسجّل: 🧠 Anki — ${words(cards)}`,
+    '',
+    `🧠 النهارده: ${words(s.anki.cards_today)} · آخر 7 أيام: ${words(s.anki.cards_week)}`,
+    `🔥 السلسلة: ${streakLine(s.streak)}`,
+    cheer(s.anki.cards_total),
+  ].join('\n') + badgesLines(badges);
+}
+
+// ---------------------------------------------------------------- workbook (pages)
+
+export function bookPanel(b: Book): string {
+  const head = '📘 <b>كتاب Menschen</b>';
+  if (b.page == null) return `${head}\n✏️ اكتب رقم الصفحة اللي وصلتلها (من 1 لـ ${b.pages_total})`;
+  return [
+    head,
+    `آخر صفحة: ${b.page} من ${b.pages_total} — ${bar(b.pct)} ${b.pct}%`,
+    '',
+    '✏️ اكتب رقم الصفحة اللي وصلتلها، أو دوس زرار:',
+  ].join('\n');
+}
+
+export function bookKb(b: Book) {
+  const rows = [];
+  if (b.page != null) {
+    const opts = [1, 2, 5].filter((n) => b.page! + n <= b.pages_total)
+      .map((n) => ({ text: `+${n} ← صفحة ${b.page! + n}`, callback_data: `bk:${b.page! + n}` }));
+    if (opts.length) rows.push(opts);
+  }
+  rows.push([{ text: '↩️ رجوع', callback_data: 'back' }]);
+  return { inline_keyboard: rows };
+}
+
+export function bookLogged(page: number, pagesDone: number, previous: number | null, s: Stats, badges: Badge[]): string {
+  const extra = previous != null && pagesDone > 0 ? ` (+${pages(pagesDone)})` : '';
+  return [
+    `✅ اتسجّل: 📘 وصلت صفحة ${page}${extra}`,
+    '',
+    `📘 الكتاب: ${bar(s.book.pct)} ${s.book.pct}% — صفحة ${s.book.page} من ${s.book.pages_total}`,
+    `🔥 السلسلة: ${streakLine(s.streak)}`,
+    cheer(page),
+  ].join('\n') + badgesLines(badges);
+}
+
+export const bookSamePage = (page: number) => `👌 صفحة ${page} متسجّلة قبل كده.`;
+
+export function badNumber(kind: string, max: number): string {
+  if (kind === 'anki') return `الرقم لازم يكون من 1 لـ ${max} كلمة.`;
+  if (kind === 'book') return `رقم الصفحة لازم يكون من 1 لـ ${max}.`;
+  if (kind === 'busuu_chapter') return `رقم الفصل لازم يكون من 1 لـ ${max}.`;
+  return badMinutes();
+}
+
+/** "2 دروس" / "50 كلمة" / "صفحة 34" for a logged entry, or its minutes. */
+export function amountText(d: { minutes: number; units?: number | null; unit?: string | null; note?: string | null }): string {
+  if (d.unit === 'lesson' && d.units != null) return lessons(d.units);
+  if (d.unit === 'card' && d.units != null) return words(d.units);
+  if (d.unit === 'page') return d.note ? d.note : pages(d.units ?? 0);
+  return fmtMin(d.minutes);
 }
 
 export function reminderKb(s: Stats, withLog = true) {
@@ -305,10 +481,14 @@ export function reminderKb(s: Stats, withLog = true) {
   return { inline_keyboard: rows };
 }
 
-export function undone(d: { source: string; minutes: number; day: string; note: string | null } | null, s: Stats): string {
+export function undone(
+  d: { source: string; minutes: number; day: string; note: string | null; units?: number | null; unit?: string | null } | null,
+  s: Stats,
+): string {
   if (!d) return 'مفيش حاجة متسجّلة أمسحها.';
   const src = s.sources.find((x) => x.code === d.source);
   const what = src ? `${src.emoji} ${iso(src.name)}` : esc(d.source);
+  if (d.unit) return `🗑️ اتمسح: ${what} — ${iso(amountText(d))} (${esc(d.day)})`;
   const note = d.note ? ` — ${iso(d.note)}` : '';
   return `🗑️ اتمسح: ${what}${note} — ${fmtMin(d.minutes)} (${esc(d.day)})`;
 }

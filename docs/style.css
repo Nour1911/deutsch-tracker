@@ -139,7 +139,10 @@ button[disabled] { opacity: .5; cursor: default; }
   margin: 12px 0 8px;
 }
 .meter > span { display: block; height: 100%; background: var(--accent); border-radius: 999px; }
-.meter.thin { height: 6px; margin: 8px 0 6px; }
+.meter.thin { height: 6px; margin: 6px 0 4px; }
+.track { margin-top: 12px; }
+.small { font-size: .8rem; }
+.picker .muted { width: 100%; }
 
 /* Stat tiles */
 .tiles { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }

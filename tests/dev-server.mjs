@@ -21,19 +21,23 @@ await rpc('set_setting', { p_key: 'dashboard_token', p_value: TOKEN });
 const today = new Date();
 const iso = (d) => d.toISOString().slice(0, 10);
 const todayIso = iso(today);
-const sample = [
-  [20, 'busuu', 15], [20, 'anki', 10], [18, 'busuu', 20], [17, 'stories', 25], [16, 'anki', 15],
-  [13, 'busuu', 15], [12, 'anki', 20], [12, 'book', 30], [11, 'busuu', 10], [9, 'stories', 15],
-  [6, 'busuu', 20], [6, 'anki', 15], [5, 'busuu', 15], [4, 'anki', 10], [4, 'stories', 30],
-  [3, 'busuu', 20], [2, 'anki', 15], [2, 'book', 25], [1, 'busuu', 15], [1, 'anki', 10],
-];
-for (const [ago, source, minutes] of sample) {
-  const d = new Date(today);
-  d.setDate(d.getDate() - ago);
-  await pg.query(`insert into activity(day, source, minutes, origin) values ($1, $2, $3, 'bot')`, [iso(d), source, minutes]);
+const ago = (n) => { const d = new Date(today); d.setDate(d.getDate() - n); return iso(d); };
+await rpc('busuu_set_chapter', { p_chapter: 22 });
+await rpc('busuu_set_total', { p_total: 5 });
+for (const [n, kind, amount] of [
+  [20, 'stories', 25], [18, 'anki', 40], [17, 'busuu', 2], [16, 'anki', 60], [13, 'book', 12],
+  [12, 'busuu', 2], [11, 'stories', 15], [9, 'anki', 50], [6, 'busuu', 1], [6, 'book', 15],
+  [5, 'anki', 80], [4, 'stories', 30], [3, 'anki', 30], [2, 'book', 18], [1, 'anki', 45],
+]) {
+  if (kind === 'stories') await rpc('log_activity', { p_today: ago(n), p_source: 'stories', p_minutes: amount });
+  if (kind === 'anki') await rpc('anki_log', { p_today: ago(n), p_cards: amount });
+  if (kind === 'book') await rpc('book_log', { p_today: ago(n), p_page: amount });
+  if (kind === 'busuu') await rpc('busuu_log', { p_today: ago(n), p_lessons: amount });
 }
+// chapter 22 is finished above (5 of 5); chapter 23 has 6 lessons, 2 done
+await rpc('busuu_set_total', { p_total: 6 });
+await rpc('busuu_log', { p_today: ago(1), p_lessons: 2 });
 await rpc('set_video_done', { p_today: todayIso, p_playlist: 'a1.1', p_pos: 20, p_done: true });
-await rpc('log_activity', { p_today: todayIso, p_source: 'busuu', p_minutes: 20 });
 await rpc('check_badges', { p_today: todayIso });
 
 const deps = {

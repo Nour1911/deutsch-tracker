@@ -106,6 +106,9 @@ async function onText(text: string, chatId: string, today: string, deps: Deps): 
   }
   if (text === T.BTN.dashboard || cmd === '/dashboard') return showDashboardLink(deps, chatId, false);
   if (cmd === '/newlink') return showDashboardLink(deps, chatId, true);
+  if (cmd === '/busuu') return showBusuu(deps, chatId, today);
+  if (cmd === '/anki') return showAnki(deps, chatId, today);
+  if (cmd === '/book') return showBook(deps, chatId, today);
   if (cmd === '/undo') {
     const r = await deps.rpc('undo_activity', { p_today: today });
     await send(deps, chatId, T.undone(r.deleted, r.stats), { reply_markup: T.MAIN_KB });
@@ -114,18 +117,54 @@ async function onText(text: string, chatId: string, today: string, deps: Deps): 
 
   const n = parseMinutes(text);
   if (n !== null) {
-    const pending = await deps.rpc('get_setting', { p_key: 'pending_log' });
-    const fresh = pending?.source && deps.now().getTime() - Date.parse(pending.at) < PENDING_TTL_MS;
-    if (fresh) {
-      if (!isValidMinutes(n)) {
-        await send(deps, chatId, T.badMinutes());
-        return;
-      }
-      await deps.rpc('set_setting', { p_key: 'pending_log', p_value: {} });
-      return logAndReply(deps, chatId, today, pending.source, n);
-    }
+    const pending = await takePending(deps);
+    if (pending) return onTypedNumber(pending, n, chatId, today, deps);
   }
   await send(deps, chatId, T.unknown(), { reply_markup: T.MAIN_KB });
+}
+
+// A typed number answers the last question the bot asked (within 30 minutes).
+type Pending = { kind: 'minutes' | 'anki' | 'book' | 'busuu_chapter'; source?: string; at: string };
+
+async function setPending(deps: Deps, kind: Pending['kind'], source?: string) {
+  await deps.rpc('set_setting', { p_key: 'pending_log', p_value: { kind, source, at: deps.now().toISOString() } });
+}
+
+async function takePending(deps: Deps): Promise<Pending | null> {
+  const p = await deps.rpc('get_setting', { p_key: 'pending_log' });
+  if (!p?.at || deps.now().getTime() - Date.parse(p.at) >= PENDING_TTL_MS) return null;
+  const kind = p.kind ?? (p.source ? 'minutes' : null); // older entries had only {source}
+  if (!kind) return null;
+  return { kind, source: p.source, at: p.at };
+}
+
+const clearPending = (deps: Deps) => deps.rpc('set_setting', { p_key: 'pending_log', p_value: {} });
+
+async function onTypedNumber(p: Pending, n: number, chatId: string, today: string, deps: Deps) {
+  if (p.kind === 'minutes') {
+    if (!isValidMinutes(n)) return void (await send(deps, chatId, T.badMinutes()));
+    await clearPending(deps);
+    return logAndReply(deps, chatId, today, p.source!, n);
+  }
+  if (p.kind === 'anki') {
+    if (!Number.isInteger(n) || n < 1 || n > 5000) return void (await send(deps, chatId, T.badNumber('anki', 5000)));
+    await clearPending(deps);
+    return logAnki(deps, chatId, today, n);
+  }
+  const s = await stats(deps, today);
+  if (p.kind === 'book') {
+    if (n < 1 || n > s.book.pages_total) return void (await send(deps, chatId, T.badNumber('book', s.book.pages_total)));
+    await clearPending(deps);
+    return logBook(deps, chatId, today, n, s);
+  }
+  if (p.kind === 'busuu_chapter') {
+    if (n < 1 || n > s.busuu.chapters_total) {
+      return void (await send(deps, chatId, T.badNumber('busuu_chapter', s.busuu.chapters_total)));
+    }
+    await clearPending(deps);
+    const b = await deps.rpc('busuu_set_chapter', { p_chapter: n });
+    await send(deps, chatId, T.busuuPanel(b), { reply_markup: T.busuuKb(b) });
+  }
 }
 
 async function onCallback(data: string, msgId: number | undefined, chatId: string, today: string, deps: Deps) {
@@ -136,18 +175,61 @@ async function onCallback(data: string, msgId: number | undefined, chatId: strin
     case 'back':
       return showSourcePicker(deps, chatId, today, msgId);
     case 'src':
+      if (a === 'busuu') return showBusuu(deps, chatId, today, msgId);
+      if (a === 'anki') return showAnki(deps, chatId, today, msgId);
+      if (a === 'book') return showBook(deps, chatId, today, msgId);
       return showMinutesPicker(deps, chatId, today, a, msgId);
     case 'min': {
       const n = Number(b);
-      if (!isValidMinutes(n)) return;
+      if (!T.MINUTE_SOURCES.includes(a) || !isValidMinutes(n)) return;
       return logAndReply(deps, chatId, today, a, n, msgId);
     }
     case 'minx': {
       const s = await stats(deps, today);
       const src = s.sources.find((x) => x.code === a);
-      if (!src) return;
-      await deps.rpc('set_setting', { p_key: 'pending_log', p_value: { source: a, at: deps.now().toISOString() } });
+      if (!src || !T.MINUTE_SOURCES.includes(a)) return;
+      await setPending(deps, 'minutes', a);
       return edit(deps, chatId, msgId, T.typeMinutes(src));
+    }
+    // Busuu: bt:<chapter>:<lessons in chapter>, bl:<chapter>:<lessons done now>, bch = change chapter
+    case 'bt':
+    case 'bl': {
+      const s = await stats(deps, today);
+      const ch = Number(a);
+      const n = Number(b);
+      if (ch !== s.busuu.chapter || !Number.isInteger(n) || n < 1 || n > 50) {
+        return showBusuu(deps, chatId, today, msgId); // old message: show the current state instead
+      }
+      if (kind === 'bt') {
+        const st = await deps.rpc('busuu_set_total', { p_total: n });
+        return edit(deps, chatId, msgId, T.busuuPanel(st), { reply_markup: T.busuuKb(st) });
+      }
+      if (s.busuu.lessons_total == null || s.busuu.finished) return showBusuu(deps, chatId, today, msgId);
+      const r = await deps.rpc('busuu_log', { p_today: today, p_lessons: n, p_origin: 'bot' });
+      const after: T.Busuu = r.stats.busuu;
+      const extra = r.chapter_done && !after.finished && after.lessons_total == null ? { reply_markup: T.busuuKb(after) } : {};
+      return edit(deps, chatId, msgId, T.busuuLogged(r.lessons, r.chapter, r.chapter_done, r.stats, r.new_badges), extra);
+    }
+    case 'bch': {
+      const s = await stats(deps, today);
+      await setPending(deps, 'busuu_chapter');
+      return edit(deps, chatId, msgId, T.typeBusuuChapter(s.busuu));
+    }
+    // Anki: ak:<cards>, akx = type a number
+    case 'ak': {
+      const n = Number(a);
+      if (!Number.isInteger(n) || n < 1 || n > 5000) return;
+      return logAnki(deps, chatId, today, n, msgId);
+    }
+    case 'akx':
+      await setPending(deps, 'anki');
+      return edit(deps, chatId, msgId, T.typeAnki());
+    // Workbook: bk:<page reached>
+    case 'bk': {
+      const page = Number(a);
+      if (!Number.isInteger(page)) return;
+      await clearPending(deps);
+      return logBook(deps, chatId, today, page, await stats(deps, today), msgId);
     }
     case 'vid': {
       const pos = Number(b);
@@ -171,6 +253,43 @@ async function showMinutesPicker(deps: Deps, chatId: string, today: string, code
   if (!src) return;
   const cur = code === 'course' ? T.currentVideo(s) : null;
   return edit(deps, chatId, msgId, T.pickMinutes(src, cur), { reply_markup: T.minutesPicker(code, cur) });
+}
+
+async function showBusuu(deps: Deps, chatId: string, today: string, editId?: number) {
+  const b = (await stats(deps, today)).busuu;
+  const extra = { reply_markup: T.busuuKb(b) };
+  return editId ? edit(deps, chatId, editId, T.busuuPanel(b), extra) : send(deps, chatId, T.busuuPanel(b), extra);
+}
+
+async function showAnki(deps: Deps, chatId: string, today: string, editId?: number) {
+  const s = await stats(deps, today);
+  const extra = { reply_markup: T.ankiKb() };
+  return editId ? edit(deps, chatId, editId, T.ankiPanel(s), extra) : send(deps, chatId, T.ankiPanel(s), extra);
+}
+
+async function showBook(deps: Deps, chatId: string, today: string, editId?: number) {
+  const b = (await stats(deps, today)).book;
+  await setPending(deps, 'book'); // so a typed page number works right away
+  const extra = { reply_markup: T.bookKb(b) };
+  return editId ? edit(deps, chatId, editId, T.bookPanel(b), extra) : send(deps, chatId, T.bookPanel(b), extra);
+}
+
+async function logAnki(deps: Deps, chatId: string, today: string, cards: number, msgId?: number) {
+  const r = await deps.rpc('anki_log', { p_today: today, p_cards: cards, p_origin: 'bot' });
+  const text = T.ankiLogged(cards, r.stats, r.new_badges);
+  return msgId ? edit(deps, chatId, msgId, text) : send(deps, chatId, text, { reply_markup: T.MAIN_KB });
+}
+
+async function logBook(deps: Deps, chatId: string, today: string, page: number, s: Stats, msgId?: number) {
+  if (page < 1 || page > s.book.pages_total) {
+    return send(deps, chatId, T.badNumber('book', s.book.pages_total));
+  }
+  if (s.book.page === page) {
+    return msgId ? edit(deps, chatId, msgId, T.bookSamePage(page)) : send(deps, chatId, T.bookSamePage(page));
+  }
+  const r = await deps.rpc('book_log', { p_today: today, p_page: page, p_origin: 'bot' });
+  const text = T.bookLogged(page, r.pages, r.previous, r.stats, r.new_badges);
+  return msgId ? edit(deps, chatId, msgId, text) : send(deps, chatId, text, { reply_markup: T.MAIN_KB });
 }
 
 async function logAndReply(deps: Deps, chatId: string, today: string, code: string, minutes: number, msgId?: number) {
@@ -333,11 +452,34 @@ async function onApi(req: Request, path: string, deps: Deps): Promise<Response> 
 
   const body = await req.json().catch(() => ({}));
   let r: any;
+  const isInt = (v: unknown, min: number, max: number) => Number.isInteger(v) && (v as number) >= min && (v as number) <= max;
   if (path === '/api/log') {
     const minutes = Number(body.minutes);
-    const sources = (await stats(deps, today)).sources.map((s) => s.code);
-    if (!sources.includes(body.source) || !isValidMinutes(minutes)) return json({ error: 'bad input' }, 400, headers);
+    if (!T.MINUTE_SOURCES.includes(body.source) || !isValidMinutes(minutes)) return json({ error: 'bad input' }, 400, headers);
     r = await deps.rpc('log_activity', { p_today: today, p_source: body.source, p_minutes: minutes, p_origin: 'dashboard' });
+  } else if (path === '/api/busuu') {
+    const b = (await stats(deps, today)).busuu;
+    if (body.set_chapter !== undefined) {
+      if (!isInt(body.set_chapter, 1, b.chapters_total)) return json({ error: 'bad input' }, 400, headers);
+      r = await deps.rpc('busuu_set_chapter', { p_chapter: body.set_chapter });
+    } else {
+      // The page sends the chapter it was showing; a stale page must not log into the wrong chapter.
+      if (body.chapter !== b.chapter) return json({ error: 'stale' }, 409, headers);
+      if (body.total !== undefined) {
+        if (!isInt(body.total, 1, 50)) return json({ error: 'bad input' }, 400, headers);
+        r = await deps.rpc('busuu_set_total', { p_total: body.total });
+      } else {
+        if (!isInt(body.lessons, 1, 50) || b.lessons_total == null || b.finished) return json({ error: 'bad input' }, 400, headers);
+        r = await deps.rpc('busuu_log', { p_today: today, p_lessons: body.lessons, p_origin: 'dashboard' });
+      }
+    }
+  } else if (path === '/api/anki') {
+    if (!isInt(body.cards, 1, 5000)) return json({ error: 'bad input' }, 400, headers);
+    r = await deps.rpc('anki_log', { p_today: today, p_cards: body.cards, p_origin: 'dashboard' });
+  } else if (path === '/api/book') {
+    const bk = (await stats(deps, today)).book;
+    if (!isInt(body.page, 1, bk.pages_total) || body.page === bk.page) return json({ error: 'bad input' }, 400, headers);
+    r = await deps.rpc('book_log', { p_today: today, p_page: body.page, p_origin: 'dashboard' });
   } else if (path === '/api/video') {
     const pos = Number(body.pos);
     if (typeof body.playlist !== 'string' || !Number.isInteger(pos) || typeof body.done !== 'boolean') {

@@ -54,6 +54,16 @@ function plural(n, one, two, few, many) {
   return `${n} ${many}`;
 }
 const days = (n) => plural(n, 'يوم', 'يومين', 'أيام', 'يوم');
+const lessonsW = (n) => plural(n, 'درس', 'درسين', 'دروس', 'درس');
+const wordsW = (n) => plural(n, 'كلمة', 'كلمتين', 'كلمات', 'كلمة');
+const pagesW = (n) => plural(n, 'صفحة', 'صفحتين', 'صفحات', 'صفحة');
+/** "درسين" / "50 كلمة" / "وصلت صفحة 34 (+صفحتين)" for an entry, or its minutes. */
+function amountText(r) {
+  if (r.unit === 'lesson') return lessonsW(r.units);
+  if (r.unit === 'card') return wordsW(r.units);
+  if (r.unit === 'page') return r.units > 0 ? `${r.note} (+${pagesW(r.units)})` : r.note;
+  return fmtMin(r.minutes);
+}
 function fmtMin(total) {
   const m = Math.max(0, Math.round(total));
   if (m === 0) return '0 دقيقة';
@@ -108,6 +118,11 @@ async function call(path, body) {
     render();
     throw new Error('اللينك ده مبقاش شغال. ابعت /dashboard للبوت.');
   }
+  if (res.status === 409) {
+    // Something changed from the bot meanwhile: refresh instead of logging into the wrong chapter.
+    load();
+    throw new Error('الصفحة كانت قديمة واتحدثت، جرّب تاني.');
+  }
   if (!res.ok) throw new Error('حصلت مشكلة، جرّب تاني.');
   return res.json();
 }
@@ -148,6 +163,35 @@ async function act(path, body, okMsg) {
 function logMinutes(code, n) {
   if (!Number.isInteger(n) || n < 1 || n > 600) return toast('الرقم لازم يكون من 1 لـ 600 دقيقة.');
   act('/api/log', { source: code, minutes: n }, `✅ اتسجّل ${fmtMin(n)}`);
+}
+
+function logCards(n) {
+  if (!Number.isInteger(n) || n < 1 || n > 5000) return toast('الرقم لازم يكون من 1 لـ 5000 كلمة.');
+  act('/api/anki', { cards: n }, `✅ اتسجّل ${wordsW(n)}`);
+}
+
+function logPage(page) {
+  const bk = state.book;
+  if (!Number.isInteger(page) || page < 1 || page > bk.pages_total) return toast(`رقم الصفحة لازم يكون من 1 لـ ${bk.pages_total}.`);
+  if (page === bk.page) return toast(`صفحة ${page} متسجّلة قبل كده.`);
+  act('/api/book', { page }, `✅ وصلت صفحة ${page}`);
+}
+
+function busuuLessons(n) {
+  act('/api/busuu', { chapter: state.busuu.chapter, lessons: n }, `✅ اتسجّل ${lessonsW(n)}`);
+}
+
+function busuuTotal(n) {
+  act('/api/busuu', { chapter: state.busuu.chapter, total: n }, `الفصل ${state.busuu.chapter} فيه ${lessonsW(n)}`);
+}
+
+function busuuChangeChapter() {
+  const b = state.busuu;
+  const v = prompt(`رقم الفصل اللي إنت فيه في Busuu (من 1 لـ ${b.chapters_total})`, String(b.chapter));
+  if (v === null) return;
+  const n = Number(v.trim());
+  if (!Number.isInteger(n) || n < 1 || n > b.chapters_total) return toast(`رقم الفصل لازم يكون من 1 لـ ${b.chapters_total}.`);
+  act('/api/busuu', { set_chapter: n }, `بقيت في الفصل ${n}`);
 }
 
 function setVideo(v, done) {
@@ -211,10 +255,34 @@ function heroCard() {
     h('p', { class: 'hero-label' }, 'مستوى A1'),
     h('p', { class: 'hero-num' }, `${state.a1_pct}%`),
     meter(state.a1_pct),
-    pl && h('p', { class: 'muted' },
-      h('bdi', {}, pl.title), `: ${pl.done} من ${pl.total} فيديو`,
-      pl.total > pl.done ? ` · فاضل ${pl.total - pl.done} (حوالي ${fmtMin(pl.remaining_minutes)})` : ' · خلص 🎉'),
-    pl && meter(pl.pct, true));
+    h('p', { class: 'muted small' }, 'محسوبة من كورس اليوتيوب (A1.1 = نص المستوى)'),
+    pl && track('📺 ', h('bdi', {}, pl.title), `: ${pl.done} من ${pl.total} فيديو`,
+      pl.total > pl.done ? ` · فاضل ${pl.total - pl.done} (حوالي ${fmtMin(pl.remaining_minutes)})` : ' · خلص 🎉',
+      pl.pct),
+    busuuTrack(),
+    bookTrack());
+}
+
+/** A labelled thin progress bar; the last argument is the percent. */
+function track(...parts) {
+  const pct = parts.pop();
+  return h('div', { class: 'track' }, h('p', { class: 'muted' }, parts), meter(pct, true));
+}
+
+function busuuTrack() {
+  const b = state.busuu;
+  if (!b) return null; // older bot version without Busuu chapters
+  const where = b.finished
+    ? ' · خلص كله 🏆'
+    : ` · الفصل ${b.chapter} من ${b.chapters_total}` + (b.lessons_total ? ` (${b.lessons_done}/${b.lessons_total})` : '');
+  return track('📱 ', h('bdi', {}, 'Busuu A1'), `: ${b.pct}%`, where, b.pct);
+}
+
+function bookTrack() {
+  const bk = state.book;
+  if (!bk) return null;
+  return track('📘 كتاب ', h('bdi', {}, 'Menschen'),
+    bk.page == null ? ': لسه ماسجّلتش صفحة' : `: ${bk.pct}% · صفحة ${bk.page} من ${bk.pages_total}`, bk.pct);
 }
 
 function tile(label, value, delta, up) {
@@ -232,36 +300,72 @@ function tilesCard() {
   else if (diff < 0) delta = `↓ ${fmtMin(-diff)} عن الـ 7 أيام اللي قبلها`;
   return h('section', { class: 'card span-6' },
     h('div', { class: 'tiles' },
-      tile('🔥 السلسلة', state.streak > 0 ? days(state.streak) : 'لسه هتبدأ', `أحسن سلسلة: ${days(state.best_streak)}`),
+      tile('🔥 السلسلة', state.streak > 0 ? days(state.streak) : 'لسه هتبدأ',
+        state.best_streak > 0 ? `أحسن سلسلة: ${days(state.best_streak)}` : null),
       tile('📅 النهارده', fmtMin(state.today_minutes)),
       tile('⏱️ آخر 7 أيام', fmtMin(state.week_minutes), delta, diff > 0),
       tile('🏅 الأوسمة', `${state.badges_earned} من ${state.badges_total}`)));
 }
 
+const toggleBtn = (code, label) => h('button', {
+  type: 'button',
+  'aria-expanded': openPicker === code,
+  onclick: () => { openPicker = openPicker === code ? null : code; render(); },
+}, label);
+
 function tasksCard() {
   const todayBy = state.daily.at(-1)?.by_source ?? {};
+  const units = state.today_units ?? {};
   const cur = currentVideo();
   const ordered = [...state.sources].sort((a, b) => (b.daily_task - a.daily_task) || 0);
   const rows = ordered.map((src) => {
-    const mins = todayBy[src.code] || 0;
-    const done = mins > 0;
+    const done = (todayBy[src.code] || 0) > 0;
     const notes = [];
-    if (done) notes.push(`النهارده: ${fmtMin(mins)}`);
-    if (src.code === 'course' && cur) notes.push(h('span', {}, 'الجاي: ', h('bdi', {}, cur.label), ` — ${fmtMin(cur.minutes)}`));
-    if (!done && src.optional) notes.push('اختياري');
-    if (!done && !src.daily_task) notes.push('لما تذاكر منه');
-
     const actions = [];
-    if (src.code === 'course' && cur) {
-      actions.push(
-        h('a', { class: 'btn', href: videoUrl(cur, cur.playlist.list_id), target: '_blank', rel: 'noopener noreferrer' }, '▶️ افتح'),
-        h('button', { type: 'button', class: 'primary', onclick: () => setVideo({ ...cur, playlist: cur.playlist.code }, true) }, '✅ خلصته'));
+    let picker = null;
+
+    if (src.code === 'course') {
+      if (done) notes.push(`النهارده: ${fmtMin(todayBy.course)}`);
+      if (cur) {
+        notes.push(h('span', {}, 'الجاي: ', h('bdi', {}, cur.label), ` — ${fmtMin(cur.minutes)}`));
+        actions.push(
+          h('a', { class: 'btn', href: videoUrl(cur, cur.playlist.list_id), target: '_blank', rel: 'noopener noreferrer' }, '▶️ افتح'),
+          h('button', { type: 'button', class: 'primary', onclick: () => setVideo({ ...cur, playlist: cur.playlist.code }, true) }, '✅ خلصته'));
+      }
+      actions.push(toggleBtn('course', '+ دقايق'));
+      picker = () => minutesPicker('course');
+    } else if (src.code === 'busuu' && state.busuu) {
+      const b = state.busuu;
+      if (units.busuu) notes.push(`النهارده: ${lessonsW(units.busuu)}`);
+      if (b.finished) {
+        notes.push('خلصت Busuu A1 كله 🏆');
+      } else if (b.lessons_total == null) {
+        notes.push(`الفصل ${b.chapter} — عدد الدروس لسه مش متسجّل`);
+        actions.push(toggleBtn('busuu', 'الفصل فيه كام درس؟'));
+        picker = busuuTotalPicker;
+      } else {
+        const left = b.lessons_total - b.lessons_done;
+        notes.push(`الفصل ${b.chapter}: ${b.lessons_done} من ${b.lessons_total} دروس`);
+        actions.push(h('button', { type: 'button', class: 'primary', onclick: () => busuuLessons(1) }, left === 1 ? '🏁 آخر درس' : '✅ درس'));
+        actions.push(toggleBtn('busuu', '+ أكتر'));
+        picker = () => busuuLessonsPicker(left);
+      }
+    } else if (src.code === 'anki' && state.anki) {
+      if (units.anki) notes.push(`النهارده: ${wordsW(units.anki)}`);
+      actions.push(toggleBtn('anki', '+ سجّل'));
+      picker = ankiPicker;
+    } else if (src.code === 'book' && state.book) {
+      const bk = state.book;
+      if (units.book) notes.push(`النهارده: ${pagesW(units.book)}`);
+      notes.push(bk.page == null ? 'لما تفتحه، سجّل الصفحة اللي وصلتلها' : `آخر صفحة: ${bk.page} من ${bk.pages_total}`);
+      actions.push(toggleBtn('book', '+ سجّل'));
+      picker = bookPicker;
+    } else {
+      if (done) notes.push(`النهارده: ${fmtMin(todayBy[src.code])}`);
+      else if (src.optional) notes.push('اختياري');
+      actions.push(toggleBtn(src.code, '+ سجّل'));
+      picker = () => minutesPicker(src.code);
     }
-    actions.push(h('button', {
-      type: 'button',
-      'aria-expanded': openPicker === src.code,
-      onclick: () => { openPicker = openPicker === src.code ? null : src.code; render(); },
-    }, src.code === 'course' ? '+ دقايق' : '+ سجّل'));
 
     const row = [
       h('span', { class: 'mark', 'aria-label': done ? 'اتعمل' : 'لسه' }, done ? '✅' : '▫️'),
@@ -271,18 +375,53 @@ function tasksCard() {
         notes.map((n) => h('small', {}, n))),
       h('div', { class: 'actions' }, actions),
     ];
-    if (openPicker === src.code) row.push(minutesPicker(src.code));
+    if (openPicker === src.code && picker) row.push(picker());
     return h('div', { class: 'task' }, row);
   });
   return h('section', { class: 'card' }, h('h2', {}, 'مهام النهارده'), rows);
 }
 
+function numberEntry(placeholder, label, max, onSubmit) {
+  const input = h('input', { type: 'number', min: 1, max, inputmode: 'numeric', placeholder, 'aria-label': label });
+  return [input, h('button', { type: 'button', class: 'primary', onclick: () => onSubmit(Number(input.value)) }, 'سجّل')];
+}
+
 function minutesPicker(code) {
-  const input = h('input', { type: 'number', min: 1, max: 600, inputmode: 'numeric', placeholder: 'رقم', 'aria-label': 'عدد الدقايق' });
   return h('div', { class: 'picker' },
     MINUTES.map((n) => h('button', { type: 'button', class: 'chip', onclick: () => logMinutes(code, n) }, `${n} د`)),
-    input,
-    h('button', { type: 'button', class: 'primary', onclick: () => logMinutes(code, Number(input.value)) }, 'سجّل'));
+    numberEntry('رقم', 'عدد الدقايق', 600, (n) => logMinutes(code, n)));
+}
+
+function ankiPicker() {
+  return h('div', { class: 'picker' },
+    h('span', { class: 'muted' }, 'راجعت كام كلمة؟'),
+    [10, 20, 30, 50, 80, 100].map((n) => h('button', { type: 'button', class: 'chip', onclick: () => logCards(n) }, String(n))),
+    numberEntry('كلمة', 'عدد الكلمات', 5000, logCards));
+}
+
+function bookPicker() {
+  const bk = state.book;
+  const quick = bk.page == null ? [] : [1, 2, 5].filter((n) => bk.page + n <= bk.pages_total)
+    .map((n) => h('button', { type: 'button', class: 'chip', onclick: () => logPage(bk.page + n) }, `+${n} ← ${bk.page + n}`));
+  return h('div', { class: 'picker' },
+    h('span', { class: 'muted' }, 'وصلت صفحة كام؟'),
+    quick,
+    numberEntry('صفحة', 'رقم الصفحة', bk.pages_total, logPage));
+}
+
+function busuuTotalPicker() {
+  return h('div', { class: 'picker' },
+    h('span', { class: 'muted' }, 'افتح الفصل في Busuu، هتلاقي «اكتمل الدرس 0/…»:'),
+    [3, 4, 5, 6, 7, 8, 9, 10].map((n) => h('button', { type: 'button', class: 'chip', onclick: () => busuuTotal(n) }, String(n))),
+    h('button', { type: 'button', onclick: busuuChangeChapter }, '✏️ أنا في فصل تاني'));
+}
+
+function busuuLessonsPicker(left) {
+  return h('div', { class: 'picker' },
+    [2, 3].filter((n) => n < left)
+      .map((n) => h('button', { type: 'button', class: 'chip', onclick: () => busuuLessons(n) }, lessonsW(n))),
+    h('button', { type: 'button', class: 'chip', onclick: () => busuuLessons(left) }, `🏁 خلصت الفصل (${lessonsW(left)})`),
+    h('button', { type: 'button', onclick: busuuChangeChapter }, '✏️ أنا في فصل تاني'));
 }
 
 // ---------------------------------------------------------------- chart
@@ -295,7 +434,16 @@ function chartCard() {
     h('div', { class: 'legend' },
       state.sources.map((src) => h('span', {}, h('i', { style: { background: `var(--s-${src.code})` } }), src.name))),
     h('div', { class: 'chart', id: 'chart' }),
+    h('p', { class: 'muted small' }, '≈ وقت تقريبي: Busuu وAnki والكتاب بيتسجّلوا بالدروس والكلمات والصفحات، والوقت بيتحسب منهم.'),
     tableOpen && dataTable());
+}
+
+const UNIT_WORD = { busuu: lessonsW, anki: wordsW, book: pagesW };
+/** "≈ 14 دقيقة · درسين" for one source on one day. */
+function dayAmount(d, code) {
+  const est = (d.estimated || []).includes(code);
+  const u = d.units?.[code];
+  return `${est ? '≈ ' : ''}${fmtMin(d.by_source[code] || 0)}${u && UNIT_WORD[code] ? ` · ${UNIT_WORD[code](u)}` : ''}`;
 }
 
 function niceMax(v) {
@@ -388,11 +536,14 @@ function showTip(anchor, d, total) {
     .filter((src) => (d.by_source[src.code] || 0) > 0)
     .map((src) => h('div', { class: 'row' },
       h('span', {}, h('i', { class: 'dot', style: { background: `var(--s-${src.code})` } }), src.name),
-      h('span', {}, fmtMin(d.by_source[src.code]))));
+      h('span', {}, dayAmount(d, src.code))));
   const parts = [h('b', {}, fmtDateLong(d.day))];
   if (rows.length === 0) parts.push(h('div', { class: 'muted' }, 'مفيش مذاكرة'));
   parts.push(...rows);
-  if (rows.length > 1) parts.push(h('div', { class: 'row' }, h('span', {}, 'المجموع'), h('span', {}, fmtMin(total))));
+  const anyEst = (d.estimated || []).length > 0;
+  if (rows.length > 1) {
+    parts.push(h('div', { class: 'row' }, h('span', {}, 'المجموع'), h('span', {}, `${anyEst ? '≈ ' : ''}${fmtMin(total)}`)));
+  }
   tip.replaceChildren(...parts);
   tip.hidden = false;
   const r = anchor.getBoundingClientRect();
@@ -418,7 +569,7 @@ function dataTable() {
     h('thead', {}, h('tr', {}, h('th', {}, 'اليوم'), used.map((src) => h('th', {}, src.name)), h('th', {}, 'المجموع'))),
     h('tbody', {}, rows.map((d) => h('tr', {},
       h('td', {}, fmtDateShort(d.day)),
-      used.map((src) => h('td', {}, d.by_source[src.code] ? fmtMin(d.by_source[src.code]) : '—')),
+      used.map((src) => h('td', {}, d.by_source[src.code] ? dayAmount(d, src.code) : '—')),
       h('td', {}, fmtMin(dayTotal(d)))))));
 }
 
@@ -479,8 +630,9 @@ function recentCard() {
       ? h('p', { class: 'muted' }, 'لسه مفيش تسجيلات. ابدأ من "مهام النهارده" أو من البوت.')
       : h('ul', { class: 'recent' }, state.recent.map((r) => {
         const src = sourceOf(r.source);
-        const bits = [fmtDateShort(r.day), fmtMin(r.minutes)];
-        if (r.note) bits.push(h('bdi', {}, r.note));
+        const bits = [fmtDateShort(r.day), h('bdi', {}, amountText(r))];
+        if (r.estimated) bits.push(`≈ ${fmtMin(r.minutes)}`);
+        if (r.note && (!r.unit || r.unit === 'lesson')) bits.push(h('bdi', {}, r.note));
         if (r.origin === 'dashboard') bits.push('من الداشبورد');
         return h('li', {},
           h('span', { class: 'dot', style: { background: `var(--s-${r.source})` } }),
