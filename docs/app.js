@@ -75,6 +75,7 @@ function fmtMin(total) {
 const asDate = (day) => new Date(`${day}T00:00:00Z`);
 const longFmt = new Intl.DateTimeFormat('ar-EG-u-nu-latn', { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' });
 const shortFmt = new Intl.DateTimeFormat('ar-EG-u-nu-latn', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+const syncFmt = new Intl.DateTimeFormat('ar-EG-u-nu-latn', { timeZone: 'Africa/Cairo', weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
 const fmtDateLong = (day) => longFmt.format(asDate(day));
 const fmtDateShort = (day) => shortFmt.format(asDate(day));
 const tickFmt = (day) => { const d = asDate(day); return `${d.getUTCDate()}/${d.getUTCMonth() + 1}`; };
@@ -351,7 +352,10 @@ function tasksCard() {
         picker = () => busuuLessonsPicker(left);
       }
     } else if (src.code === 'anki' && state.anki) {
+      const a = state.anki;
       if (units.anki) notes.push(`النهارده: ${wordsW(units.anki)}`);
+      if (a.due != null) notes.push(`مستني مراجعة: ${wordsW(a.due)} · عندك ${wordsW(a.words || 0)}`);
+      notes.push(a.synced_at ? `آخر مزامنة من الكمبيوتر: ${syncFmt.format(new Date(a.synced_at))}` : 'لسه مااتربطش بالكمبيوتر');
       actions.push(toggleBtn('anki', '+ سجّل'));
       picker = ankiPicker;
     } else if (src.code === 'book' && state.book) {
@@ -634,6 +638,7 @@ function recentCard() {
         if (r.estimated) bits.push(`≈ ${fmtMin(r.minutes)}`);
         if (r.note && (!r.unit || r.unit === 'lesson')) bits.push(h('bdi', {}, r.note));
         if (r.origin === 'dashboard') bits.push('من الداشبورد');
+        if (r.origin === 'anki') bits.push('من الكمبيوتر');
         return h('li', {},
           h('span', { class: 'dot', style: { background: `var(--s-${r.source})` } }),
           h('div', { class: 'what' },

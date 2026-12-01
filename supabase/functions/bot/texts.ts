@@ -1,5 +1,7 @@
 // All bot wording (Egyptian Arabic) and keyboards. Messages use Telegram HTML mode.
 
+import { cairoNow } from './util.ts';
+
 export type Source = { code: string; name: string; emoji: string; daily_task: boolean; optional: boolean };
 export type NextVideo = { pos: number; youtube_id: string; label: string; lektion: number | null; minutes: number };
 export type Playlist = {
@@ -11,7 +13,18 @@ export type Busuu = {
   finished: boolean; pct: number;
 };
 export type Book = { page: number | null; pages_total: number; pct: number };
-export type Anki = { cards_today: number; cards_week: number; cards_total: number };
+export type Anki = {
+  cards_today: number; cards_week: number; cards_total: number;
+  // filled once the PC sync (AnkiConnect) has run
+  words?: number | null; due?: number | null; synced_at?: string | null;
+  decks?: { name: string; total: number; due: number }[] | null;
+};
+
+/** Did the PC send Anki data today (Cairo date)? null = the PC sync was never set up. */
+export function ankiSyncedToday(s: Stats): boolean | null {
+  if (!s.anki.synced_at) return null;
+  return cairoNow(new Date(s.anki.synced_at)).date === s.today;
+}
 export type Stats = {
   today: string; streak: number; best_streak: number; total_minutes: number; total_days: number;
   today_minutes: number; week_minutes: number; week_days: number; prev_week_minutes: number;
@@ -142,8 +155,11 @@ function taskLines(s: Stats, cur: Current | null): string {
         const part = b.lessons_total ? ` (${b.lessons_done}/${b.lessons_total})` : '';
         return `${mark} ${src.emoji} ${iso(src.name)} — الفصل ${b.chapter}${part}`;
       }
-      if (src.code === 'anki' && s.anki.cards_today > 0) {
-        return `${mark} ${src.emoji} ${iso(src.name)} (${words(s.anki.cards_today)})`;
+      if (src.code === 'anki') {
+        const bits = [];
+        if (s.anki.cards_today > 0) bits.push(`راجعت ${words(s.anki.cards_today)}`);
+        if (s.anki.due) bits.push(`مستني ${words(s.anki.due)}`);
+        return `${mark} ${src.emoji} ${iso(src.name)}${bits.length ? ` — ${bits.join(' · ')}` : ''}`;
       }
       return `${mark} ${src.emoji} ${iso(src.name)}${src.optional ? ' (لو فاضي)' : ''}`;
     })
@@ -288,6 +304,9 @@ export function morning(s: Stats): string {
 
 export function evening(s: Stats): string {
   const cur = currentVideo(s);
+  const pcLine = ankiSyncedToday(s) === false
+    ? ['', '💻 Anki ماتزامنش النهارده من الكمبيوتر (يمكن كان مقفول). أول ما تفتح الجهاز هيزامن لوحده.']
+    : [];
   if (s.today_minutes === 0) {
     return [
       '🌙 <b>Guten Abend!</b>',
@@ -295,6 +314,7 @@ export function evening(s: Stats): string {
       s.streak > 0
         ? `🔥 سلسلتك ${days(s.streak)} — 10 دقايق بس تحافظ عليها!`
         : '10 دقايق بس النهارده تفرق 💪',
+      ...pcLine,
     ].join('\n');
   }
   return [
@@ -303,6 +323,34 @@ export function evening(s: Stats): string {
     taskLines(s, cur),
     '',
     `🔥 السلسلة: ${streakLine(s.streak)}`,
+    ...pcLine,
+  ].join('\n');
+}
+
+// ---------------------------------------------------------------- Anki sync from the PC
+
+export function ankiSynced(s: Stats, newToday: number, badges: Badge[]): string {
+  const lines = [`🧠 <b>Anki اتزامن من الكمبيوتر</b> ✅`];
+  if (newToday > 0) lines.push(`النهارده راجعت ${words(s.anki.cards_today)}`);
+  if (s.anki.due != null) lines.push(s.anki.due > 0 ? `مستني مراجعة: ${words(s.anki.due)}` : 'مفيش كلمات مستنية مراجعة 🎉');
+  if (s.anki.words) lines.push(`عندك ${words(s.anki.words)} في الكروت`);
+  return lines.join('\n') + badgesLines(badges);
+}
+
+export const ANKI_PROBLEMS: Record<string, string> = {
+  full_sync: '⚠️ <b>Anki على الكمبيوتر مستني منك قرار</b>\nAnki عايز مزامنة كاملة. افتح Anki على الكمبيوتر، ولو سألك اختار <b>Download</b> (تنزيل من AnkiWeb) عشان مراجعات الموبايل ماتضيعش.',
+  not_logged_in: '⚠️ Anki على الكمبيوتر مش داخل على حساب AnkiWeb، فمش قادر يجيب مراجعات الموبايل. افتح Anki على الكمبيوتر ودوس <b>مزامنة</b> وادخل بحسابك.',
+  anki_missing: '⚠️ مالقيتش برنامج Anki على الكمبيوتر في مكانه المعتاد.',
+  failed: '⚠️ مزامنة Anki من الكمبيوتر ماكملتش. هتتجرّب تاني تلقائي.',
+};
+
+export function pcLink(url: string): string {
+  return [
+    '🔗 <b>كود ربط الكمبيوتر</b> (دوس عليه يتنسخ):',
+    '',
+    `<code>${esc(url)}</code>`,
+    '',
+    'الصقه في برنامج الإعداد على الكمبيوتر، ومتبعتهوش لحد. لو اتسرّب ابعت /newlink.',
   ].join('\n');
 }
 
@@ -340,7 +388,10 @@ function trackLines(s: Stats): string[] {
   const book = bk.page == null
     ? '📘 كتاب Menschen: لسه ماسجّلتش صفحة'
     : `📘 كتاب Menschen: ${bar(bk.pct)} ${bk.pct}% — صفحة ${bk.page} من ${bk.pages_total}`;
-  const anki = `🧠 Anki: آخر 7 أيام ${words(s.anki.cards_week)} · من الأول ${words(s.anki.cards_total)}`;
+  const a = s.anki;
+  const anki = a.words
+    ? `🧠 Anki: ${words(a.words)} في الكروت · مستني ${words(a.due ?? 0)} · آخر 7 أيام راجعت ${words(a.cards_week)}`
+    : `🧠 Anki: آخر 7 أيام ${words(a.cards_week)} · من الأول ${words(a.cards_total)}`;
   return [busuu, book, anki];
 }
 

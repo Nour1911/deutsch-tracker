@@ -215,7 +215,11 @@ select jsonb_build_object(
   'anki',              jsonb_build_object(
                          'cards_today', coalesce((select sum(units) from activity where source = 'anki' and unit = 'card' and day = p_today), 0)::int,
                          'cards_week',  coalesce((select sum(units) from activity where source = 'anki' and unit = 'card' and day between p_today - 6 and p_today), 0)::int,
-                         'cards_total', coalesce((select sum(units) from activity where source = 'anki' and unit = 'card' and day <= p_today), 0)::int),
+                         'cards_total', coalesce((select sum(units) from activity where source = 'anki' and unit = 'card' and day <= p_today), 0)::int)
+                       -- from the PC sync: words in your decks, due now, last sync time
+                       || coalesce((select jsonb_build_object('words', value->'words', 'due', value->'due',
+                                                              'decks', value->'decks', 'synced_at', value->'synced_at')
+                                    from app_settings where key = 'anki_status'), '{}'::jsonb),
   'today_units',       coalesce((select jsonb_object_agg(source, u)
                                    from (select source, sum(units)::int as u from activity
                                          where day = p_today and units is not null group by source) x), '{}'::jsonb),
@@ -398,6 +402,45 @@ begin
 end;
 $$;
 
+-- Anki on the PC (AnkiConnect): the real review count and time per day.
+-- For a day with reviews, it replaces what was typed by hand (the real count includes it).
+create or replace function public.anki_sync(p_today date, p_days jsonb, p_status jsonb)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  d       jsonb;
+  v_day   date;
+  v_cards int;
+  v_secs  int;
+  before_today int := coalesce((select sum(units) from activity
+                                where source = 'anki' and unit = 'card' and day = p_today), 0)::int;
+begin
+  for d in select * from jsonb_array_elements(coalesce(p_days, '[]'::jsonb)) loop
+    v_day   := (d->>'day')::date;
+    v_cards := coalesce((d->>'cards')::int, 0);
+    v_secs  := greatest(coalesce((d->>'seconds')::int, 0), 0);
+    continue when v_day is null or v_day > p_today or v_day < p_today - 30 or v_cards < 0 or v_cards > 5000;
+    delete from activity where source = 'anki' and origin = 'anki' and day = v_day;
+    if v_cards > 0 then
+      delete from activity where source = 'anki' and origin <> 'anki' and day = v_day;
+      insert into activity(day, source, minutes, origin, note, units, unit, estimated)
+      values (v_day, 'anki', least(600, greatest(1, ceil(v_secs / 60.0)))::int, 'anki',
+              format('%s كلمة (من Anki)', v_cards), v_cards, 'card', false);
+    end if;
+  end loop;
+  insert into app_settings(key, value)
+  values ('anki_status', coalesce(p_status, '{}'::jsonb) || jsonb_build_object('synced_at', now()))
+  on conflict (key) do update set value = excluded.value, updated_at = now();
+  return jsonb_build_object(
+    'before_today', before_today,
+    'today', coalesce((select sum(units) from activity where source = 'anki' and unit = 'card' and day = p_today), 0)::int,
+    'new_badges', check_badges(p_today),
+    'stats', stats_core(p_today));
+end;
+$$;
+
 -- Workbook: the page you reached (time is estimated from the pages since last time).
 create or replace function public.book_log(p_today date, p_page int, p_origin text default 'bot')
 returns jsonb
@@ -564,7 +607,7 @@ begin
       and p.proname in ('stats_core', 'check_badges', 'log_activity', 'set_video_done', 'undo_activity',
                         'dashboard_state', 'claim_reminder', 'release_reminder', 'get_setting', 'set_setting',
                         'busuu_state', 'book_state', 'setting_num', 'busuu_log', 'busuu_set_total',
-                        'busuu_set_chapter', 'anki_log', 'book_log')
+                        'busuu_set_chapter', 'anki_log', 'book_log', 'anki_sync')
   loop
     execute format('revoke all on function %s from public, anon, authenticated', f.sig);
     execute format('grant execute on function %s to service_role', f.sig);

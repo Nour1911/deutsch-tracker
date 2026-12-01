@@ -106,6 +106,11 @@ async function onText(text: string, chatId: string, today: string, deps: Deps): 
   }
   if (text === T.BTN.dashboard || cmd === '/dashboard') return showDashboardLink(deps, chatId, false);
   if (cmd === '/newlink') return showDashboardLink(deps, chatId, true);
+  if (cmd === '/pclink') {
+    const url = await dashboardUrlWithToken(deps, false);
+    await send(deps, chatId, url ? T.pcLink(url) : T.noDashboardUrl());
+    return;
+  }
   if (cmd === '/busuu') return showBusuu(deps, chatId, today);
   if (cmd === '/anki') return showAnki(deps, chatId, today);
   if (cmd === '/book') return showBook(deps, chatId, today);
@@ -480,6 +485,33 @@ async function onApi(req: Request, path: string, deps: Deps): Promise<Response> 
     const bk = (await stats(deps, today)).book;
     if (!isInt(body.page, 1, bk.pages_total) || body.page === bk.page) return json({ error: 'bad input' }, 400, headers);
     r = await deps.rpc('book_log', { p_today: today, p_page: body.page, p_origin: 'dashboard' });
+  } else if (path === '/api/anki-sync') {
+    // Sent by pc/anki-sync.mjs on the user's PC.
+    const days = Array.isArray(body.days) ? body.days : null;
+    const okDay = (d: any) => d && /^\d{4}-\d{2}-\d{2}$/.test(String(d.day)) && isInt(d.cards, 0, 5000) && isInt(d.seconds, 0, 86400);
+    const st = body.status ?? {};
+    const decks = Array.isArray(st.decks) ? st.decks : [];
+    const okDeck = (d: any) => d && typeof d.name === 'string' && d.name.length <= 60 && isInt(d.total, 0, 100000) && isInt(d.due, 0, 100000);
+    if (!days || days.length > 31 || !days.every(okDay) || !isInt(st.words, 0, 100000) || !isInt(st.due, 0, 100000) ||
+        decks.length > 50 || !decks.every(okDeck)) {
+      return json({ error: 'bad input' }, 400, headers);
+    }
+    const status = { words: st.words, due: st.due, decks: decks.map((d: any) => ({ name: d.name, total: d.total, due: d.due })) };
+    const res = await deps.rpc('anki_sync', { p_today: today, p_days: days, p_status: status });
+    const newToday = res.today - res.before_today;
+    if (deps.env.ownerChatId && (newToday > 0 || res.new_badges?.length)) {
+      await send(deps, deps.env.ownerChatId, T.ankiSynced(res.stats, newToday, res.new_badges))
+        .catch((e) => deps.log('anki sync msg failed', errMsg(e)));
+    }
+    return json({ ok: true, today: res.today, due: status.due }, 200, headers);
+  } else if (path === '/api/anki-problem') {
+    const kind = String(body.kind ?? '');
+    if (!T.ANKI_PROBLEMS[kind]) return json({ error: 'bad input' }, 400, headers);
+    // at most one message per problem per day
+    if (deps.env.ownerChatId && await deps.rpc('claim_reminder', { p_day: today, p_kind: `anki_${kind}` })) {
+      await send(deps, deps.env.ownerChatId, T.ANKI_PROBLEMS[kind]).catch((e) => deps.log('anki problem msg failed', errMsg(e)));
+    }
+    return json({ ok: true }, 200, headers);
   } else if (path === '/api/video') {
     const pos = Number(body.pos);
     if (typeof body.playlist !== 'string' || !Number.isInteger(pos) || typeof body.done !== 'boolean') {

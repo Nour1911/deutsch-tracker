@@ -652,6 +652,84 @@ await test('Busuu, Anki and book from the dashboard', async () => {
   assert.equal((await post('/api/book', { page: 101 })).status, 400);
 });
 
+section('Anki sync from the PC');
+
+const ankiBody = (days, status = { words: 311, due: 82, decks: [{ name: 'L1L2', total: 140, due: 39 }] }) => ({ days, status });
+
+await test('real counts replace what was typed that day, with real time', async () => {
+  tg.calls.length = 0;
+  const before = await rows(pg, `select units from activity where source = 'anki' and day = '2026-12-05'`);
+  assert.deepEqual(before, [{ units: 30 }], 'typed from the dashboard earlier');
+  const res = await api(deps, '/api/anki-sync', { method: 'POST', token: dashToken,
+    body: ankiBody([{ day: '2026-12-05', cards: 76, seconds: 499 }, { day: '2026-12-04', cards: 0, seconds: 0 }]) });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).today, 76);
+  const after = await rows(pg, `select origin, units, minutes, estimated from activity where source = 'anki' and day = '2026-12-05'`);
+  assert.deepEqual(after, [{ origin: 'anki', units: 76, minutes: 9, estimated: false }]);
+  const msg = sent(tg).at(-1).body.text;
+  assert.match(msg, /Anki اتزامن من الكمبيوتر/);
+  assert.match(msg, /النهارده راجعت 76 كلمة/);
+  assert.match(msg, /مستني مراجعة: 82 كلمة/);
+  assert.match(msg, /عندك 311 كلمة في الكروت/);
+  const s = await rpc('stats_core', { p_today: '2026-12-05' });
+  assert.equal(s.anki.words, 311);
+  assert.equal(s.anki.due, 82);
+  assert.ok(s.anki.synced_at);
+});
+
+await test('the same sync again changes nothing and sends nothing', async () => {
+  tg.calls.length = 0;
+  await api(deps, '/api/anki-sync', { method: 'POST', token: dashToken, body: ankiBody([{ day: '2026-12-05', cards: 76, seconds: 499 }]) });
+  assert.equal(sent(tg).length, 0);
+  const [{ n }] = await rows(pg, `select count(*)::int as n from activity where source = 'anki' and day = '2026-12-05'`);
+  assert.equal(n, 1);
+});
+
+await test('a day with no reviews on the PC keeps what was typed (phone not synced yet)', async () => {
+  const before = await rows(pg, `select sum(units)::int as u from activity where source = 'anki' and day = '2026-12-01'`);
+  await api(deps, '/api/anki-sync', { method: 'POST', token: dashToken, body: ankiBody([{ day: '2026-12-01', cards: 0, seconds: 0 }]) });
+  const after = await rows(pg, `select sum(units)::int as u from activity where source = 'anki' and day = '2026-12-01'`);
+  assert.deepEqual(after, before);
+  assert.equal(before[0].u, 170);
+});
+
+await test('bad sync data is refused', async () => {
+  const bad = [
+    { days: 'x', status: { words: 1, due: 1, decks: [] } },
+    ankiBody([{ day: '2026-12-05', cards: 6000, seconds: 1 }]),
+    ankiBody([{ day: '5/12/2026', cards: 1, seconds: 1 }]),
+    { days: [], status: { due: 1, decks: [] } },
+    ankiBody([], { words: 1, due: 1, decks: [{ name: 'x'.repeat(61), total: 1, due: 0 }] }),
+  ];
+  for (const body of bad) {
+    assert.equal((await api(deps, '/api/anki-sync', { method: 'POST', token: dashToken, body })).status, 400, JSON.stringify(body).slice(0, 80));
+  }
+  assert.equal((await api(deps, '/api/anki-sync', { method: 'POST', body: ankiBody([]) })).status, 401, 'needs the token');
+});
+
+await test('PC problems are reported at most once a day', async () => {
+  tg.calls.length = 0;
+  await api(deps, '/api/anki-problem', { method: 'POST', token: dashToken, body: { kind: 'full_sync' } });
+  await api(deps, '/api/anki-problem', { method: 'POST', token: dashToken, body: { kind: 'full_sync' } });
+  assert.equal(sent(tg).length, 1);
+  assert.match(sent(tg)[0].body.text, /Download/);
+  assert.equal((await api(deps, '/api/anki-problem', { method: 'POST', token: dashToken, body: { kind: '<script>' } })).status, 400);
+});
+
+await test('/pclink gives the link as tap-to-copy code', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, '/pclink'));
+  const t = sent(tg)[0].body.text;
+  assert.ok(t.includes(`<code>https://example.github.io/deutsch-tracker/#api=https%3A%2F%2Fexample.supabase.co%2Ffunctions%2Fv1%2Fbot&amp;k=${dashToken}</code>`));
+});
+
+await test('evening reminder says when the PC did not sync Anki today', async () => {
+  const sentKinds = await tickAt('2026-12-06T16:30:00Z');
+  assert.deepEqual(sentKinds, ['evening']);
+  assert.match(sent(tg)[0].body.text, /Anki ماتزامنش النهارده من الكمبيوتر/);
+  setNow('2026-12-05T10:00:00Z');
+});
+
 await test('a new badge earned from the dashboard is announced on Telegram', async () => {
   tg.calls.length = 0;
   await api(deps, '/api/log', { method: 'POST', token: dashToken, body: { source: 'stories', minutes: 300 } });
