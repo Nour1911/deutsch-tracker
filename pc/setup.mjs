@@ -15,8 +15,10 @@ const SCRIPT = fileURLToPath(new URL('./anki-sync.mjs', import.meta.url));
 const NODE = process.execPath;
 const TASK = 'Deutsch Anki Sync';
 
+// -EncodedCommand (UTF-16) keeps Arabic text intact; plain -Command turns it into "????" on Windows PowerShell 5.1.
 function ps(command) {
-  return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { encoding: 'utf8' });
+  const encoded = Buffer.from(command, 'utf16le').toString('base64');
+  return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], { encoding: 'utf8' });
 }
 const q = (s) => `'${String(s).replaceAll("'", "''")}'`; // PowerShell single-quoted string
 
@@ -68,17 +70,30 @@ try {
   console.log('2) ✓ المزامنة هتشتغل كل يوم الساعة 6. ولو الجهاز كان مقفول، هتشتغل أول ما يفتح.');
 }
 
-// 3) desktop shortcut for a manual sync
-ps([
-  `$desk = [Environment]::GetFolderPath('Desktop')`,
-  `$s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $desk 'زامن Anki.lnk'))`,
-  `$s.TargetPath = ${q(NODE)}`,
-  `$s.Arguments = ${q(`"${SCRIPT}" --force --pause`)}`,
-  `$s.WorkingDirectory = ${q(DIR)}`,
-  `$s.Description = 'Sync Anki reviews to the Deutsch tracker bot'`,
-  `$s.Save()`,
-].join('; '));
-console.log('3) ✓ اتعمل اختصار "زامن Anki" على سطح المكتب.');
+// 3) desktop shortcut for a manual sync (a problem here must not stop the setup)
+try {
+  createShortcut();
+  console.log('3) ✓ اتعمل اختصار "زامن Anki" على سطح المكتب.');
+} catch (e) {
+  console.log('3) ⚠️ ماقدرتش أعمل الاختصار، بس ده مش مشكلة: المزامنة التلقائية شغالة.');
+}
+
+function createShortcut() {
+  // WScript.Shell saves an ASCII name reliably; then rename it to the Arabic name.
+  ps([
+    `$desk = [Environment]::GetFolderPath('Desktop')`,
+    `$tmp = Join-Path $desk 'Anki Sync.lnk'`,
+    `$final = Join-Path $desk 'زامن Anki.lnk'`,
+    `$s = (New-Object -ComObject WScript.Shell).CreateShortcut($tmp)`,
+    `$s.TargetPath = ${q(NODE)}`,
+    `$s.Arguments = ${q(`"${SCRIPT}" --force --pause`)}`,
+    `$s.WorkingDirectory = ${q(DIR)}`,
+    `$s.Description = 'Sync Anki reviews to the Deutsch tracker bot'`,
+    `$s.Save()`,
+    `if (Test-Path -LiteralPath $final) { Remove-Item -LiteralPath $final }`,
+    `Rename-Item -LiteralPath $tmp -NewName 'زامن Anki.lnk'`,
+  ].join('; '));
+}
 
 // 4) first sync
 console.log('4) أول مزامنة ...\n');
