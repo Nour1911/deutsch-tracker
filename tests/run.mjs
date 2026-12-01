@@ -1,0 +1,489 @@
+// Runs every check against a real Postgres (PGlite) and a fake Telegram.
+// Usage: npm test
+
+import assert from 'node:assert/strict';
+import { handle, routePath, webhookSecret } from '../supabase/functions/bot/app.ts';
+import { telegramClient } from '../supabase/functions/bot/telegram.ts';
+import * as T from '../supabase/functions/bot/texts.ts';
+import { cairoNow, parseMinutes } from '../supabase/functions/bot/util.ts';
+import { api, cbQuery, createDb, makeDeps, postUpdate, readSchema, textMsg, tick } from './harness.mjs';
+
+let passed = 0;
+const failures = [];
+async function test(name, fn) {
+  try {
+    await fn();
+    passed++;
+    console.log(`  ✓ ${name}`);
+  } catch (e) {
+    failures.push(name);
+    console.log(`  ✗ ${name}\n      ${e.message.split('\n').join('\n      ')}`);
+  }
+}
+const section = (s) => console.log(`\n${s}`);
+const OWNER = '555';
+// Bidi isolates (U+2066..U+2069) are stripped so the checks read like the message on screen.
+const clean = (t) => (typeof t === 'string' ? t.replace(/[⁦-⁩]/g, '') : t);
+const sent = (tg, method = 'sendMessage') =>
+  tg.calls.filter((c) => c.method === method).map((c) => ({ ...c, body: { ...c.body, text: clean(c.body.text) } }));
+const lastText = (tg) => clean(tg.calls.filter((c) => c.method === 'sendMessage' || c.method === 'editMessageText').at(-1)?.body.text ?? '');
+const rows = async (pg, sql, params) => (await pg.query(sql, params)).rows;
+
+// --------------------------------------------------------------------------
+section('Helpers');
+
+await test('fmtMin speaks natural Egyptian Arabic', () => {
+  assert.equal(T.fmtMin(0), '0 دقيقة');
+  assert.equal(T.fmtMin(1), 'دقيقة');
+  assert.equal(T.fmtMin(2), 'دقيقتين');
+  assert.equal(T.fmtMin(5), '5 دقايق');
+  assert.equal(T.fmtMin(30), '30 دقيقة');
+  assert.equal(T.fmtMin(60), 'ساعة');
+  assert.equal(T.fmtMin(120), 'ساعتين');
+  assert.equal(T.fmtMin(200), '3 س 20 د');
+  assert.equal(T.days(1), 'يوم');
+  assert.equal(T.days(5), '5 أيام');
+  assert.equal(T.days(14), '14 يوم');
+});
+
+await test('progress bar', () => {
+  assert.equal(T.bar(0), '░░░░░░░░░░');
+  assert.equal(T.bar(57.6), '██████░░░░');
+  assert.equal(T.bar(150), '██████████');
+});
+
+await test('Latin names are isolated so Arabic lines keep their order', () => {
+  assert.equal(T.iso('Busuu'), '⁨Busuu⁩');
+  assert.equal(T.iso('<b>'), '⁨&lt;b&gt;⁩', 'still HTML-escaped');
+});
+
+await test('routePath strips the function prefix', () => {
+  assert.equal(routePath('/functions/v1/bot/api/state'), '/api/state');
+  assert.equal(routePath('/bot/telegram'), '/telegram');
+  assert.equal(routePath('/bot'), '/');
+});
+
+await test('typed minutes accept Arabic digits', () => {
+  assert.equal(parseMinutes('٢٠'), 20);
+  assert.equal(parseMinutes(' 45 '), 45);
+  assert.equal(parseMinutes('20 دقيقة'), null);
+});
+
+await test('Cairo time: winter UTC+2 and summer UTC+3', () => {
+  const winter = cairoNow(new Date('2026-12-01T08:00:00Z'));
+  assert.deepEqual(winter, { date: '2026-12-01', minutes: 600, weekday: 'Tue' });
+  const summer = cairoNow(new Date('2027-07-02T07:00:00Z'));
+  assert.equal(summer.minutes, 600, 'July 2027 07:00Z should be 10:00 in Cairo (summer time)');
+  const lateNight = cairoNow(new Date('2026-12-01T22:30:00Z'));
+  assert.equal(lateNight.date, '2026-12-02', '00:30 Cairo is already the next day');
+});
+
+await test('Telegram client never puts the token in errors', async () => {
+  const token = '999:SECRET-TOKEN';
+  const fakeFetch = async () => new Response(JSON.stringify({ ok: false, description: 'Bad Request: chat not found' }));
+  const tg = telegramClient(token, fakeFetch);
+  await assert.rejects(tg.call('sendMessage', {}), (e) => !e.message.includes('SECRET') && e.message.includes('chat not found'));
+});
+
+// --------------------------------------------------------------------------
+section('Database');
+
+const pg = await createDb();
+const { deps, tg, setNow } = makeDeps(pg);
+const rpc = deps.rpc;
+
+await test('schema can be run a second time without errors or duplicates', async () => {
+  await pg.exec(await readSchema());
+  const [{ n }] = await rows(pg, 'select count(*)::int as n from videos');
+  assert.equal(n, 33);
+  const [{ d }] = await rows(pg, 'select count(*)::int as d from videos where done_at is not null');
+  assert.equal(d, 19);
+});
+
+await test('starting point: 19 of 33 videos, A1 = 28.8%, next is Lektion 7 Teil 1', async () => {
+  const s = await rpc('stats_core', { p_today: '2026-12-01' });
+  const p = s.playlists[0];
+  assert.equal(p.done, 19);
+  assert.equal(p.total, 33);
+  assert.equal(p.pct, 57.6);
+  assert.equal(p.next.pos, 20);
+  assert.equal(p.next.youtube_id, '4ROO6A7JIAU');
+  assert.equal(p.next.label, 'Lektion 7 · Teil 1');
+  assert.equal(p.remaining_minutes, 367);
+  assert.equal(s.a1_pct, 28.8);
+  assert.equal(s.streak, 0);
+  assert.equal(s.total_minutes, 0);
+});
+
+await test('starting badges are given silently (quarter of A1, half of A1.1)', async () => {
+  const got = (await rows(pg, 'select code from badges_earned order by code')).map((r) => r.code);
+  assert.deepEqual(got, ['a11_half', 'a1_25']);
+});
+
+await test('public roles cannot read tables or call functions', async () => {
+  for (const role of ['anon', 'authenticated']) {
+    await pg.exec(`set role ${role}`);
+    try {
+      await assert.rejects(pg.query('select * from activity'), /permission denied/);
+      await assert.rejects(pg.query('select * from app_settings'), /permission denied/);
+      await assert.rejects(pg.query(`select stats_core('2026-12-01')`), /permission denied/);
+      await assert.rejects(pg.query(`select set_setting('dashboard_token', '"x"')`), /permission denied/);
+    } finally {
+      await pg.exec('reset role');
+    }
+  }
+});
+
+await test('every table has row level security on', async () => {
+  const r = await rows(pg, `select relname from pg_class c join pg_namespace n on n.oid = c.relnamespace
+                            where n.nspname = 'public' and c.relkind = 'r' and not c.relrowsecurity`);
+  assert.deepEqual(r, []);
+});
+
+// --------------------------------------------------------------------------
+section('Telegram security');
+
+await test('wrong webhook secret is rejected and nothing is sent', async () => {
+  const res = await postUpdate(deps, textMsg(OWNER, '/start'), 'wrong');
+  assert.equal(res.status, 403);
+  assert.equal(tg.calls.length, 0);
+});
+
+await test('strangers are ignored silently', async () => {
+  const res = await postUpdate(deps, textMsg('999', '/start'));
+  assert.equal(res.status, 200);
+  assert.equal(tg.calls.length, 0);
+});
+
+await test('group chats are ignored', async () => {
+  await postUpdate(deps, textMsg(OWNER, '/start', 'group'));
+  assert.equal(tg.calls.length, 0);
+});
+
+await test('setup mode (no OWNER_CHAT_ID yet): /start only tells you your chat id', async () => {
+  const m = makeDeps(pg, { env: { ownerChatId: null } });
+  await postUpdate(m.deps, textMsg('777', '/start'));
+  assert.equal(m.tg.calls.length, 1);
+  assert.match(m.tg.calls[0].body.text, /<code>777<\/code>/);
+  await postUpdate(m.deps, textMsg('777', T.BTN.progress));
+  assert.equal(m.tg.calls.length, 1, 'nothing else works before setup');
+});
+
+// --------------------------------------------------------------------------
+section('Bot flows');
+
+await test('/start shows the welcome and the main keyboard with your reminder times', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, '/start'));
+  const m = sent(tg)[0].body;
+  assert.match(m.text, /10:00/);
+  assert.match(m.text, /18:30/);
+  assert.deepEqual(m.reply_markup, T.MAIN_KB);
+});
+
+await test('log flow: source → minutes → saved', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, T.BTN.log));
+  const picker = sent(tg)[0].body.reply_markup.inline_keyboard.flat();
+  assert.equal(picker.length, 5);
+  assert.ok(picker.some((b) => b.callback_data === 'src:busuu'));
+
+  await postUpdate(deps, cbQuery(OWNER, 'src:busuu'));
+  const ed = sent(tg, 'editMessageText').at(-1).body;
+  assert.match(ed.text, /Busuu/);
+  const btns = ed.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+  assert.ok(btns.includes('min:busuu:30'));
+  assert.ok(sent(tg, 'answerCallbackQuery').length >= 1, 'callback is acknowledged');
+
+  await postUpdate(deps, cbQuery(OWNER, 'min:busuu:30'));
+  const done = sent(tg, 'editMessageText').at(-1).body.text;
+  assert.match(done, /اتسجّل: 📱 Busuu — 30 دقيقة/);
+  assert.match(done, /أول يوم مذاكرة/, 'first-day badge is announced');
+  const a = await rows(pg, `select day::text, source, minutes, origin from activity`);
+  assert.deepEqual(a, [{ day: '2026-12-01', source: 'busuu', minutes: 30, origin: 'bot' }]);
+});
+
+await test('next video card links the right YouTube video', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, T.BTN.next));
+  const m = sent(tg)[0].body;
+  assert.match(m.text, /Lektion 7 · Teil 1/);
+  assert.match(m.text, /فيديو 20 من 33/);
+  const kb = m.reply_markup.inline_keyboard.flat();
+  assert.ok(kb[0].url.includes('v=4ROO6A7JIAU'));
+  assert.ok(kb[0].url.includes('list=PL_Lje8xtkLIrDBN78pbFG5r1xFOIHXIBj'));
+  assert.equal(kb[1].callback_data, 'vid:a1.1:20');
+});
+
+await test('marking the video done counts its minutes and shows the next one', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, cbQuery(OWNER, 'vid:a1.1:20'));
+  const t = lastText(tg);
+  assert.match(t, /خلصت <b>Lektion 7 · Teil 1<\/b>/);
+  assert.match(t, /20\/33/);
+  assert.match(t, /الجاي: <b>Lektion 7 · Teil 2<\/b>/);
+  const a = await rows(pg, `select source, minutes from activity where video_pos = 20`);
+  assert.deepEqual(a, [{ source: 'course', minutes: 29 }]);
+});
+
+await test('pressing ✅ twice does not count the video twice', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, cbQuery(OWNER, 'vid:a1.1:20'));
+  assert.match(lastText(tg), /متسجّل إنه خلص قبل كده/);
+  const [{ n }] = await rows(pg, `select count(*)::int as n from activity where video_pos = 20`);
+  assert.equal(n, 1);
+});
+
+await test('typed minutes ("٢٠") after "رقم تاني"', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, cbQuery(OWNER, 'minx:anki'));
+  assert.match(lastText(tg), /اكتب عدد الدقايق/);
+  await postUpdate(deps, textMsg(OWNER, '٢٠'));
+  assert.match(lastText(tg), /Anki — 20 دقيقة/);
+  const pending = await rpc('get_setting', { p_key: 'pending_log' });
+  assert.deepEqual(pending, {});
+});
+
+await test('a number without a pending choice is not logged', async () => {
+  tg.calls.length = 0;
+  const before = (await rows(pg, 'select count(*)::int as n from activity'))[0].n;
+  await postUpdate(deps, textMsg(OWNER, '25'));
+  assert.match(lastText(tg), /مش فاهم/);
+  assert.equal((await rows(pg, 'select count(*)::int as n from activity'))[0].n, before);
+});
+
+await test('a pending choice expires after 30 minutes', async () => {
+  await postUpdate(deps, cbQuery(OWNER, 'minx:busuu'));
+  setNow('2026-12-01T08:31:00Z');
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, '15'));
+  assert.match(lastText(tg), /مش فاهم/);
+  setNow('2026-12-01T08:00:00Z');
+});
+
+await test('out-of-range minutes are refused', async () => {
+  await postUpdate(deps, cbQuery(OWNER, 'minx:busuu'));
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, '700'));
+  assert.match(lastText(tg), /من 1 لـ 600/);
+  await rpc('set_setting', { p_key: 'pending_log', p_value: {} });
+});
+
+await test('/progress summary', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, '/progress'));
+  const t = lastText(tg);
+  assert.match(t, /20\/33/);
+  assert.match(t, /30\.3%/);
+  assert.match(t, /النهارده: 1 س 19 د/); // 30 + 29 + 20
+  assert.match(t, /فاضل 13 فيديو/);
+});
+
+await test('/undo removes the last entry', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, '/undo'));
+  assert.match(lastText(tg), /اتمسح: 🧠 Anki — 20 دقيقة/);
+  const a = await rows(pg, `select source from activity where source = 'anki'`);
+  assert.equal(a.length, 0);
+});
+
+let dashToken = '';
+await test('/dashboard gives a private link; /newlink replaces it', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, '/dashboard'));
+  const url1 = sent(tg)[0].body.reply_markup.inline_keyboard[0][0].url;
+  assert.match(url1, /^https:\/\/example\.github\.io\/deutsch-tracker\/#api=https%3A%2F%2Fexample\.supabase\.co%2Ffunctions%2Fv1%2Fbot&k=[0-9a-f]{48}$/);
+  await postUpdate(deps, textMsg(OWNER, T.BTN.dashboard));
+  const url2 = sent(tg)[1].body.reply_markup.inline_keyboard[0][0].url;
+  assert.equal(url2, url1, 'same link until you ask for a new one');
+  await postUpdate(deps, textMsg(OWNER, '/newlink'));
+  const url3 = sent(tg)[2].body.reply_markup.inline_keyboard[0][0].url;
+  assert.notEqual(url3, url1);
+  dashToken = url3.split('&k=')[1];
+});
+
+// --------------------------------------------------------------------------
+section('Streak');
+
+await test('streak grows day by day, survives until the end of the next day, then resets', async () => {
+  const s1 = await rpc('stats_core', { p_today: '2026-12-01' });
+  assert.equal(s1.streak, 1);
+  await rpc('log_activity', { p_today: '2026-12-02', p_source: 'anki', p_minutes: 10 });
+  const r3 = await rpc('log_activity', { p_today: '2026-12-03', p_source: 'anki', p_minutes: 10 });
+  assert.equal(r3.stats.streak, 3);
+  assert.ok(r3.new_badges.some((b) => b.code === 'streak_3'), '3-day badge');
+  const s4 = await rpc('stats_core', { p_today: '2026-12-04' });
+  assert.equal(s4.streak, 3, 'not studied yet today: streak still alive');
+  const s5 = await rpc('stats_core', { p_today: '2026-12-05' });
+  assert.equal(s5.streak, 0, 'a whole day missed: streak reset');
+  assert.equal(s5.best_streak, 3);
+});
+
+await test('week totals compare with the previous 7 days', async () => {
+  const s = await rpc('stats_core', { p_today: '2026-12-09' });
+  assert.equal(s.week_minutes, 10, 'only 12-03 is inside 12-03..12-09');
+  assert.equal(s.week_days, 1);
+  assert.equal(s.prev_week_minutes, 69, '12-01 and 12-02 are in the previous 7 days');
+});
+
+// --------------------------------------------------------------------------
+section('Reminders (cron tick)');
+
+await test('wrong cron secret is rejected', async () => {
+  const res = await tick(deps, 'nope');
+  assert.equal(res.status, 403);
+});
+
+const tickAt = async (iso) => {
+  setNow(iso);
+  tg.calls.length = 0;
+  return (await (await tick(deps)).json()).sent;
+};
+
+await test('09:45 Cairo: nothing yet', async () => {
+  assert.deepEqual(await tickAt('2026-12-04T07:45:00Z'), []);
+});
+
+await test('10:00 Cairo: morning tasks with the next video', async () => {
+  assert.deepEqual(await tickAt('2026-12-04T08:00:00Z'), ['morning']);
+  const t = sent(tg)[0].body.text;
+  assert.match(t, /Guten Morgen/);
+  assert.match(t, /▫️ 📺 Lektion 7 · Teil 2/);
+  assert.match(t, /سلسلتك 3 أيام/);
+});
+
+await test('10:15 Cairo: not sent twice', async () => {
+  assert.deepEqual(await tickAt('2026-12-04T08:15:00Z'), []);
+});
+
+await test('18:30 Cairo on Friday: evening + weekly report', async () => {
+  assert.deepEqual(await tickAt('2026-12-04T16:30:00Z'), ['evening', 'weekly']);
+  assert.match(sent(tg)[0].body.text, /Guten Abend/);
+  assert.match(sent(tg)[0].body.text, /لسه مفيش مذاكرة/);
+  assert.match(sent(tg)[1].body.text, /تقرير الأسبوع/);
+  assert.ok(sent(tg)[1].body.reply_markup.inline_keyboard[0][0].url.includes('#api='));
+});
+
+await test('evening message after studying lists the tasks', async () => {
+  await rpc('log_activity', { p_today: '2026-12-05', p_source: 'busuu', p_minutes: 15 });
+  assert.deepEqual(await tickAt('2026-12-05T16:30:00Z'), ['evening']);
+  const t = sent(tg)[0].body.text;
+  assert.match(t, /النهارده ذاكرت 15 دقيقة/);
+  assert.match(t, /✅ 📱 Busuu/);
+  assert.match(t, /▫️ 🧠 Anki/);
+});
+
+await test('a failed send is retried on the next tick', async () => {
+  setNow('2026-12-06T08:00:00Z');
+  tg.failSends(1);
+  tg.calls.length = 0;
+  const first = (await (await tick(deps)).json()).sent;
+  assert.deepEqual(first, []);
+  const second = await tickAt('2026-12-06T08:15:00Z');
+  assert.deepEqual(second, ['morning']);
+});
+
+await test('more than 3 hours late: the reminder is skipped', async () => {
+  assert.deepEqual(await tickAt('2026-12-07T11:30:00Z'), []); // 13:30 Cairo
+});
+
+await test('summer time: 10:00 Cairo is 07:00 UTC', async () => {
+  assert.deepEqual(await tickAt('2027-07-02T07:00:00Z'), ['morning']);
+});
+
+setNow('2026-12-05T10:00:00Z');
+
+// --------------------------------------------------------------------------
+section('Dashboard API');
+
+await test('CORS preflight allows only the dashboard origin', async () => {
+  const res = await api(deps, '/api/state', { method: 'OPTIONS' });
+  assert.equal(res.status, 204);
+  assert.equal(res.headers.get('access-control-allow-origin'), 'https://example.github.io');
+});
+
+await test('no token / old token → 401', async () => {
+  assert.equal((await api(deps, '/api/state')).status, 401);
+  assert.equal((await api(deps, '/api/state', { token: 'a'.repeat(48) })).status, 401);
+});
+
+await test('state has everything the page needs', async () => {
+  const res = await api(deps, '/api/state', { token: dashToken });
+  assert.equal(res.status, 200);
+  const s = await res.json();
+  assert.equal(s.videos.length, 33);
+  assert.equal(s.daily.length, 28);
+  assert.equal(s.daily.at(-1).day, '2026-12-05');
+  assert.equal(s.badges.length, 16);
+  assert.ok(s.recent.length > 0);
+  assert.equal(s.sources.length, 5);
+});
+
+await test('log from the dashboard', async () => {
+  const res = await api(deps, '/api/log', { method: 'POST', token: dashToken, body: { source: 'stories', minutes: 15 } });
+  assert.equal(res.status, 200);
+  const s = await res.json();
+  assert.ok(s.today_sources.includes('stories'));
+  const a = await rows(pg, `select origin from activity where source = 'stories'`);
+  assert.deepEqual(a, [{ origin: 'dashboard' }]);
+});
+
+await test('bad input is refused', async () => {
+  for (const body of [{ source: 'x', minutes: 10 }, { source: 'busuu', minutes: 0 }, { source: 'busuu', minutes: 601 }, { source: 'busuu', minutes: 'abc' }]) {
+    const res = await api(deps, '/api/log', { method: 'POST', token: dashToken, body });
+    assert.equal(res.status, 400, JSON.stringify(body));
+  }
+  assert.equal((await api(deps, '/api/video', { method: 'POST', token: dashToken, body: { playlist: 'a1.1', pos: '21' } })).status, 400);
+});
+
+await test('tick a video on and off from the dashboard', async () => {
+  let s = await (await api(deps, '/api/video', { method: 'POST', token: dashToken, body: { playlist: 'a1.1', pos: 21, done: true } })).json();
+  assert.equal(s.playlists[0].done, 21);
+  s = await (await api(deps, '/api/video', { method: 'POST', token: dashToken, body: { playlist: 'a1.1', pos: 21, done: false } })).json();
+  assert.equal(s.playlists[0].done, 20);
+  const a = await rows(pg, `select * from activity where video_pos = 21`);
+  assert.equal(a.length, 0, 'its minutes are removed too');
+});
+
+await test('delete one entry from the dashboard', async () => {
+  const [{ id }] = await rows(pg, `select id from activity where source = 'stories'`);
+  const s = await (await api(deps, '/api/undo', { method: 'POST', token: dashToken, body: { id } })).json();
+  assert.ok(!s.today_sources.includes('stories'));
+});
+
+await test('a new badge earned from the dashboard is announced on Telegram', async () => {
+  tg.calls.length = 0;
+  await api(deps, '/api/log', { method: 'POST', token: dashToken, body: { source: 'book', minutes: 300 } });
+  assert.match(sent(tg).at(-1).body.text, /مبروك/);
+  assert.match(sent(tg).at(-1).body.text, /5 ساعات مذاكرة/);
+});
+
+// --------------------------------------------------------------------------
+section('One-time setup endpoint');
+
+await test('wrong secret → 403', async () => {
+  const res = await handle(new Request('https://example.supabase.co/functions/v1/bot/setup?secret=nope'), deps);
+  assert.equal(res.status, 403);
+});
+
+await test('sets the webhook with the derived secret and the command menu', async () => {
+  tg.calls.length = 0;
+  const res = await handle(new Request(`https://example.supabase.co/functions/v1/bot/setup?secret=${deps.env.cronSecret}`), deps);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.ok, true);
+  const wh = tg.calls.find((c) => c.method === 'setWebhook').body;
+  assert.equal(wh.url, 'https://example.supabase.co/functions/v1/bot/telegram');
+  assert.equal(wh.secret_token, await webhookSecret(deps.env.botToken));
+  assert.match(wh.secret_token, /^[0-9a-f]{64}$/);
+  assert.ok(tg.calls.some((c) => c.method === 'setMyCommands'));
+});
+
+await test('unknown paths → 404', async () => {
+  const res = await handle(new Request('https://example.supabase.co/functions/v1/bot/whatever'), deps);
+  assert.equal(res.status, 404);
+});
+
+// --------------------------------------------------------------------------
+console.log(`\n${passed} passed, ${failures.length} failed`);
+if (failures.length) process.exit(1);

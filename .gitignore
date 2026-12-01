@@ -1,0 +1,17 @@
+# secrets and local settings: never commit
+.env
+.env.*
+*.local
+*.secret
+secrets/
+
+# dependencies and tool state
+node_modules/
+supabase/.temp/
+supabase/.branches/
+.playwright-cli/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/

@@ -1,0 +1,14 @@
+{
+  "name": "deutsch-tracker",
+  "private": true,
+  "type": "module",
+  "description": "Personal German learning tracker: Telegram bot + dashboard on Supabase.",
+  "scripts": {
+    "test": "node tests/run.mjs",
+    "check-secrets": "node scripts/check-secrets.mjs",
+    "dev": "node tests/dev-server.mjs"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.1"
+  }
+}

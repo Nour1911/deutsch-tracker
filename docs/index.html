@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https://*.supabase.co http://127.0.0.1:*; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex, nofollow">
+  <title>رحلتي مع الألماني</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 3 3'%3E%3Crect width='3' height='1' fill='%23000'/%3E%3Crect y='1' width='3' height='1' fill='%23d00'/%3E%3Crect y='2' width='3' height='1' fill='%23fc0'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div>
+      <h1>رحلتي مع الألماني <span class="flag" aria-hidden="true"></span></h1>
+      <p class="sub" id="today-label">&nbsp;</p>
+    </div>
+    <button type="button" class="ghost" id="refresh" aria-label="تحديث">↻</button>
+  </header>
+
+  <main id="app" aria-live="polite">
+    <p class="muted center">بيحمّل…</p>
+  </main>
+
+  <div id="toast" role="status" hidden></div>
+  <div id="tip" class="tip" role="tooltip" hidden></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

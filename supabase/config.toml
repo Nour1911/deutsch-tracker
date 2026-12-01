@@ -1,0 +1,7 @@
+# Minimal Supabase CLI config, used only to deploy the Edge Function.
+project_id = "deutsch-tracker"
+
+[functions.bot]
+# Telegram, the cron job and the dashboard don't send Supabase user tokens.
+# Each route checks its own secret inside the function instead.
+verify_jwt = false
