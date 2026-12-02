@@ -37,6 +37,11 @@ for (const [n, kind, amount] of [
 // chapter 22 is finished above (5 of 5); chapter 23 has 6 lessons, 2 done
 await rpc('busuu_set_total', { p_total: 6 });
 await rpc('busuu_log', { p_today: ago(1), p_lessons: 2 });
+for (const [n, p] of [[9, 2], [6, 1], [5, 3], [4, 2], [3, 1], [2, 2], [1, 4]]) {
+  await rpc('quran_log_pages', { p_today: ago(n), p_pages: p });
+}
+await rpc('hifz_upto', { p_today: todayIso, p_surah: 95 });
+await rpc('hifz_add', { p_today: ago(1), p_surah: 94, p_ayat: 5 });
 await rpc('set_video_done', { p_today: todayIso, p_playlist: 'a1.1', p_pos: 20, p_done: true });
 await rpc('check_badges', { p_today: todayIso });
 

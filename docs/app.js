@@ -250,7 +250,7 @@ function render() {
   $('#today-label').textContent = fmtDateLong(state.today);
   app.replaceChildren(
     h('div', { class: 'grid' },
-      heroCard(), tilesCard(), tasksCard(), chartCard(), courseCard(), badgesCard(), recentCard()),
+      heroCard(), tilesCard(), tasksCard(), quranCard(), chartCard(), courseCard(), badgesCard(), recentCard()),
     h('footer', {}, 'اللينك ده شخصي، متبعتهوش لحد. لو اتسرّب ابعت /newlink للبوت.'));
   drawChart();
 }
@@ -439,6 +439,94 @@ function busuuLessonsPicker(left) {
       .map((n) => h('button', { type: 'button', class: 'chip', onclick: () => busuuLessons(n) }, lessonsW(n))),
     h('button', { type: 'button', class: 'chip', onclick: () => busuuLessons(left) }, `🏁 خلصت الفصل (${lessonsW(left)})`),
     h('button', { type: 'button', onclick: busuuChangeChapter }, '✏️ أنا في فصل تاني'));
+}
+
+// ---------------------------------------------------------------- Quran: wird + hifz
+
+const ayatW = (n) => plural(n, 'آية', 'آيتين', 'آيات', 'آية');
+
+function quranCard() {
+  const q = state.quran;
+  const hz = state.hifz;
+  if (!q || !hz) return null; // older bot version
+
+  // wird: pages only
+  const strip = h('div', { class: 'strip', role: 'img', 'aria-label': 'صفحات الورد في آخر 14 يوم' },
+    q.daily.map((d) => {
+      const max = Math.max(5, ...q.daily.map((x) => x.pages));
+      return h('span', { title: `${fmtDateShort(d.day)}: ${pagesW(d.pages)}`, class: d.pages ? 'on' : '',
+        style: { height: `${Math.max(3, Math.round((d.pages / max) * 36))}px` } });
+    }));
+  const wird = h('div', { class: 'half' },
+    h('h3', {}, '📖 الورد'),
+    h('div', { class: 'tiles' },
+      tile('النهارده', q.today ? pagesW(q.today) : 'لسه'),
+      tile('🔥 ورا بعض', q.streak ? days(q.streak) : '—', q.best_streak > 1 ? `أحسن: ${days(q.best_streak)}` : null),
+      tile('آخر 7 أيام', pagesW(q.week)),
+      tile('من الأول', pagesW(q.total))),
+    strip,
+    h('div', { class: 'picker flat' },
+      h('span', { class: 'muted' }, 'قريت كام صفحة؟'),
+      [1, 2, 3, 5, 10, 20].map((n) => h('button', { type: 'button', class: 'chip', onclick: () => logWird(n) }, String(n))),
+      numberEntry('صفحة', 'عدد الصفحات', 604, logWird),
+      q.recent.length > 0 && h('button', { type: 'button', onclick: undoWird }, '↩️ امسح آخر تسجيل')));
+
+  // hifz: Juz' 'Amma
+  const c = hz.current;
+  const left = c ? c.ayat - c.done : 0;
+  const hifz = h('div', { class: 'half' },
+    h('h3', {}, '📗 حفظ جزء عمّ'),
+    h('p', { class: 'muted' }, `حافظ ${hz.surahs_done} من ${hz.surahs_total} سورة · ${ayatW(hz.ayat_done)} من ${hz.ayat_total}`,
+      hz.today_ayat ? ` · النهارده ${ayatW(hz.today_ayat)}` : ''),
+    meter(hz.pct, true),
+    c
+      ? h('div', { class: 'current' },
+        h('p', {}, '▶️ بتحفظ دلوقتي: ', h('b', {}, `سورة ${c.name}`), ` — ${c.done} من ${c.ayat} آية`),
+        h('div', { class: 'actions' },
+          [1, 3, 5].filter((n) => n < left).map((n) => h('button', { type: 'button', class: 'chip', onclick: () => hifzPost({ surah: c.surah, ayat: n }, `✅ ${ayatW(n)}`) }, `+${ayatW(n)}`)),
+          h('button', { type: 'button', class: 'primary', onclick: () => hifzPost({ surah: c.surah, memorized: true }, `🎉 خلصت سورة ${c.name}`) }, '✅ خلصت السورة')))
+      : h('p', {}, '🤲 ختمت حفظ جزء عمّ!'),
+    h('div', { class: 'surahs' }, [...hz.surahs].sort((a, b) => b.surah - a.surah).map((s) => {
+      const full = s.done === s.ayat;
+      const cls = `chip${full ? ' done' : ''}${!full && s.done > 0 ? ' part' : ''}${c && c.surah === s.surah ? ' next' : ''}`;
+      return h('button', {
+        type: 'button', class: cls, 'aria-pressed': full,
+        title: `سورة ${s.name}: ${s.done} من ${s.ayat} آية`,
+        onclick: () => {
+          if (full) {
+            if (confirm(`تشيل علامة الحفظ من سورة ${s.name}؟`)) hifzPost({ surah: s.surah, memorized: false }, `اتشالت العلامة من ${s.name}`);
+          } else if (confirm(`تعلّم إنك حفظت سورة ${s.name} كلها؟`)) {
+            hifzPost({ surah: s.surah, memorized: true }, `✅ سورة ${s.name}`);
+          }
+        },
+      }, full ? `✓ ${s.name}` : s.done > 0 ? `${s.name} ${s.done}/${s.ayat}` : s.name);
+    })),
+    h('div', { class: 'actions' },
+      h('button', { type: 'button', onclick: hifzUpto }, '🧭 أنا حافظ لحد سورة…'),
+      hz.ayat_done > 0 && h('button', { type: 'button', onclick: () => act('/api/hifz-undo', {}, '↩️ اتراجعت عن آخر خطوة') }, '↩️ تراجع')));
+
+  return h('section', { class: 'card quran' }, h('h2', {}, 'القرآن'), h('div', { class: 'halves' }, wird, hifz));
+}
+
+function logWird(n) {
+  if (!Number.isInteger(n) || n < 1 || n > 604) return toast('الرقم لازم يكون من 1 لـ 604.');
+  act('/api/quran', { pages: n }, `✅ ${pagesW(n)} — تقبّل الله 🤲`);
+}
+
+function undoWird() {
+  const last = state.quran.recent[0];
+  if (last && confirm(`تمسح آخر تسجيل للورد (${pagesW(last.pages)})؟`)) act('/api/quran-undo', { id: last.id }, '🗑️ اتمسح');
+}
+
+const hifzPost = (body, msg) => act('/api/hifz', body, msg);
+
+function hifzUpto() {
+  const names = [...state.hifz.surahs].sort((a, b) => b.surah - a.surah).map((s) => s.name);
+  const v = prompt(`حافظ من سورة الناس لحد أنهي سورة؟ اكتب اسمها (مثلاً: الضحى)\n${names.join('، ')}`);
+  if (!v) return;
+  const s = state.hifz.surahs.find((x) => x.name === v.trim().replace(/^سورة\s+/, ''));
+  if (!s) return toast('مالقيتش السورة دي في جزء عمّ.');
+  hifzPost({ upto: s.surah }, `🧭 اتسجّل إنك حافظ لحد سورة ${s.name}`);
 }
 
 // ---------------------------------------------------------------- chart

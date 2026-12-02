@@ -506,6 +506,137 @@ await test('/progress shows Busuu, the book and Anki', async () => {
   assert.match(t, /Anki: آخر 7 أيام 170 كلمة/);
 });
 
+section('Quran (wird)');
+
+await test('/quran shows the panel; asks to set your place in the mushaf', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, T.BTN.quran));
+  const t = lastText(tg);
+  assert.match(t, /ورد القرآن/);
+  assert.match(t, /لسه ماسجّلتش ورد النهارده/);
+  assert.doesNotMatch(t, /الختمة|حدد مكانك/, 'wird is pages only');
+  assert.ok(kbData(tg).includes('q:3'));
+  assert.ok(!kbData(tg).includes('qundo'), 'nothing to undo yet');
+});
+
+await test('3 pages → saved apart from German study, first-day badge', async () => {
+  const before = await rpc('stats_core', { p_today: '2026-12-01' });
+  tg.calls.length = 0;
+  await postUpdate(deps, cbQuery(OWNER, 'q:3'));
+  const t = lastText(tg);
+  assert.match(t, /اتسجّل: 📖 3 صفحات/);
+  assert.match(t, /النهارده: 3 صفحات · 🔥 يوم ورا بعض/);
+  assert.match(t, /أول يوم ورد/);
+  assert.match(t, /تقبّل الله/);
+  const after = await rpc('stats_core', { p_today: '2026-12-01' });
+  assert.equal(after.today_minutes, before.today_minutes, 'German minutes untouched');
+  assert.equal(after.total_days, before.total_days);
+});
+
+await test('typed pages ("٢") after ✏️', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, cbQuery(OWNER, 'qx'));
+  await postUpdate(deps, textMsg(OWNER, '٢'));
+  assert.match(lastText(tg), /النهارده: 5 صفحات/);
+});
+
+await test('↩️ undo removes the last wird entry', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, cbQuery(OWNER, 'qundo'));
+  assert.match(lastText(tg), /اتمسح من الورد: صفحتين/);
+  const q = await rpc('quran_stats', { p_today: '2026-12-01' });
+  assert.equal(q.today, 3);
+});
+
+section('Hifz (Juz\' \'Amma)');
+
+await test('the surah list is Juz\' \'Amma: 37 surahs, 564 ayat', async () => {
+  const [{ n, a }] = await rows(pg, 'select count(*)::int as n, sum(ayat)::int as a from quran_surahs');
+  assert.deepEqual({ n, a }, { n: 37, a: 564 });
+});
+
+await test('/hifz first time: 0 of 37, suggests An-Nas, offers "I know up to…"', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, T.BTN.hifz));
+  const t = lastText(tg);
+  assert.match(t, /حافظ 0 من 37 سورة · 0 آية من 564/);
+  assert.match(t, /بتحفظ دلوقتي: <b>سورة الناس<\/b> — 0 من 6 آية/);
+  assert.ok(kbData(tg).includes('h:upto'));
+  assert.ok(kbData(tg).includes('h:a:114:3'));
+});
+
+await test('"I know from An-Nas up to Ad-Duha" marks 22 surahs, not counted as today', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, cbQuery(OWNER, 'h:upto'));
+  assert.ok(kbData(tg).includes('h:u:93'));
+  await postUpdate(deps, cbQuery(OWNER, 'h:u:93'));
+  const t = lastText(tg);
+  assert.match(t, /حافظ من سورة الناس لحد سورة الضحى/);
+  assert.match(t, /حافظ 22 من 37 سورة · 157 آية من 564/);
+  assert.match(t, /ربع جزء عمّ حفظ/, 'badge');
+  const h = await rpc('hifz_stats', { p_today: '2026-12-01' });
+  assert.equal(h.today_ayat, 0);
+  assert.equal(h.current.name, 'الليل');
+});
+
+await test('+3 ayat of Al-Layl, then finish it → next is Ash-Shams', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, cbQuery(OWNER, 'h:a:92:3'));
+  assert.match(lastText(tg), /اتسجّل: 📗 3 آيات من سورة الليل/);
+  assert.match(lastText(tg), /الجاي: سورة الليل — 3 من 21 آية/);
+  await postUpdate(deps, cbQuery(OWNER, 'h:f:92'));
+  const t = lastText(tg);
+  assert.match(t, /اتسجّل: 📗 18 آية من سورة الليل/);
+  assert.match(t, /خلصت حفظ سورة الليل/);
+  assert.match(t, /الجاي: سورة الشمس — 0 من 15 آية/);
+  const h = await rpc('hifz_stats', { p_today: '2026-12-01' });
+  assert.equal(h.today_ayat, 21);
+});
+
+await test('an old button for Al-Layl does nothing', async () => {
+  const before = await rpc('hifz_stats', { p_today: '2026-12-01' });
+  tg.calls.length = 0;
+  await postUpdate(deps, cbQuery(OWNER, 'h:a:92:1'));
+  assert.match(lastText(tg), /بتحفظ دلوقتي: <b>سورة الشمس<\/b>/);
+  const after = await rpc('hifz_stats', { p_today: '2026-12-01' });
+  assert.equal(after.ayat_done, before.ayat_done);
+});
+
+await test('pick another surah (An-Naba)', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, cbQuery(OWNER, 'h:pick'));
+  const picks = kbData(tg).filter((d) => d.startsWith('h:s:'));
+  assert.ok(picks.includes('h:s:78'));
+  assert.ok(!picks.includes('h:s:114'), 'memorized surahs are not offered');
+  await postUpdate(deps, cbQuery(OWNER, 'h:s:78'));
+  assert.match(lastText(tg), /بتحفظ دلوقتي: <b>سورة النبأ<\/b> — 0 من 40 آية/);
+});
+
+await test('↩️ undo the last hifz step', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, cbQuery(OWNER, 'h:undo'));
+  assert.match(lastText(tg), /اتشال: 18 آية من سورة الليل/);
+  const h = await rpc('hifz_stats', { p_today: '2026-12-01' });
+  assert.equal(h.surahs.find((s) => s.surah === 92).done, 3);
+  assert.equal(h.today_ayat, 3);
+});
+
+await test('/progress ends with the wird and hifz lines', async () => {
+  tg.calls.length = 0;
+  await postUpdate(deps, textMsg(OWNER, '/progress'));
+  const t = lastText(tg);
+  assert.match(t, /📖 الورد: النهارده 3 صفحات · 🔥 يوم · آخر 7 أيام 3 صفحات/);
+  assert.match(t, /📗 الحفظ: 22 من 37 سورة \(28\.4%\) · بتحفظ سورة النبأ/);
+});
+
+await test('wird streak counts days in a row on its own', async () => {
+  await rpc('quran_log_pages', { p_today: '2026-12-02', p_pages: 1 });
+  const q = await rpc('quran_stats', { p_today: '2026-12-03' });
+  assert.equal(q.streak, 2, 'still alive the next day');
+  const gap = await rpc('quran_stats', { p_today: '2026-12-04' });
+  assert.equal(gap.streak, 0);
+});
+
 // --------------------------------------------------------------------------
 section('Reminders (cron tick)');
 
@@ -536,8 +667,11 @@ await test('10:15 Cairo: not sent twice', async () => {
   assert.deepEqual(await tickAt('2026-12-04T08:15:00Z'), []);
 });
 
-await test('18:30 Cairo on Friday: evening + weekly report', async () => {
-  assert.deepEqual(await tickAt('2026-12-04T16:30:00Z'), ['evening', 'weekly']);
+await test('18:30 Cairo on Friday: evening + weekly report + wird question', async () => {
+  assert.deepEqual(await tickAt('2026-12-04T16:30:00Z'), ['evening', 'weekly', 'quran']);
+  assert.match(sent(tg)[2].body.text, /قريت كام صفحة النهارده/);
+  assert.match(sent(tg)[1].body.text, /📖 الورد: 4 صفحات في 2 من 7 أيام/);
+  assert.match(sent(tg)[1].body.text, /📗 الحفظ: 3 آيات الأسبوع ده/);
   assert.match(sent(tg)[0].body.text, /Guten Abend/);
   assert.match(sent(tg)[0].body.text, /لسه مفيش مذاكرة/);
   assert.match(sent(tg)[1].body.text, /تقرير الأسبوع/);
@@ -547,7 +681,9 @@ await test('18:30 Cairo on Friday: evening + weekly report', async () => {
 
 await test('evening message after studying lists the tasks', async () => {
   await rpc('log_activity', { p_today: '2026-12-05', p_source: 'busuu', p_minutes: 15 });
-  assert.deepEqual(await tickAt('2026-12-05T16:30:00Z'), ['evening']);
+  await rpc('quran_log_pages', { p_today: '2026-12-05', p_pages: 2 });
+  assert.deepEqual(await tickAt('2026-12-05T16:30:00Z'), ['evening', 'quran']);
+  assert.equal(sent(tg).length, 1, 'wird already logged today: no question');
   const t = sent(tg)[0].body.text;
   assert.match(t, /النهارده ذاكرت 15 دقيقة/);
   assert.match(t, /✅ 📱 Busuu/);
@@ -595,7 +731,8 @@ await test('state has everything the page needs', async () => {
   assert.equal(s.videos.length, 33);
   assert.equal(s.daily.length, 28);
   assert.equal(s.daily.at(-1).day, '2026-12-05');
-  assert.equal(s.badges.length, 25);
+  assert.equal(s.badges.length, 33);
+  assert.equal(s.hifz.surahs.length, 37);
   assert.ok(s.recent.some((r) => r.unit === 'card' && r.estimated === true), 'recent entries carry units');
   assert.ok(s.daily.at(-5).units.anki === 170, 'daily units for the chart tooltip (12-01)');
   assert.ok(s.recent.length > 0);
@@ -725,7 +862,7 @@ await test('/pclink gives the link as tap-to-copy code', async () => {
 
 await test('evening reminder says when the PC did not sync Anki today', async () => {
   const sentKinds = await tickAt('2026-12-06T16:30:00Z');
-  assert.deepEqual(sentKinds, ['evening']);
+  assert.deepEqual(sentKinds, ['evening', 'quran']);
   assert.match(sent(tg)[0].body.text, /Anki ماتزامنش النهارده من الكمبيوتر/);
   setNow('2026-12-05T10:00:00Z');
 });
@@ -775,6 +912,35 @@ await test('the dashboard 🔄 button leaves the same request', async () => {
   assert.equal(res.status, 200);
   assert.equal((await (await api(deps, '/api/anki-request', { token: dashToken })).json()).requested, true);
   await rpc('set_setting', { p_key: 'anki_sync_request', p_value: {} });
+});
+
+await test('wird from the dashboard: log, undo, bad input', async () => {
+  const post = (path, body) => api(deps, path, { method: 'POST', token: dashToken, body });
+  const before = (await (await api(deps, '/api/state', { token: dashToken })).json()).quran.today;
+  let s = await (await post('/api/quran', { pages: 4 })).json();
+  assert.equal(s.quran.today, before + 4);
+  assert.ok(Array.isArray(s.quran.daily) && s.quran.daily.length === 14);
+  s = await (await post('/api/quran-undo', { id: s.quran.recent[0].id })).json();
+  assert.equal(s.quran.today, before);
+  assert.equal((await post('/api/quran', { pages: 0 })).status, 400);
+});
+
+await test('hifz from the dashboard: whole surah on/off, ayat, current, upto, undo', async () => {
+  const post = (path, body) => api(deps, path, { method: 'POST', token: dashToken, body });
+  const done = (s, n) => s.hifz.surahs.find((x) => x.surah === n).done;
+  let s = await (await post('/api/hifz', { surah: 91, memorized: true })).json();
+  assert.equal(done(s, 91), 15);
+  s = await (await post('/api/hifz', { surah: 91, memorized: false })).json();
+  assert.equal(done(s, 91), 0);
+  s = await (await post('/api/hifz', { surah: 90, ayat: 4 })).json();
+  assert.equal(done(s, 90), 4);
+  s = await (await post('/api/hifz', { current: 89 })).json();
+  assert.equal(s.hifz.current.surah, 89);
+  s = await (await post('/api/hifz-undo', {})).json();
+  assert.equal(done(s, 90), 0);
+  assert.equal((await post('/api/hifz', { surah: 50, ayat: 1 })).status, 400, 'not in Juz\' \'Amma');
+  assert.equal((await post('/api/hifz', { surah: 90, ayat: 0 })).status, 400);
+  assert.equal((await post('/api/hifz', { upto: 12 })).status, 400);
 });
 
 await test('a new badge earned from the dashboard is announced on Telegram', async () => {

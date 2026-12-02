@@ -34,6 +34,14 @@ export type Stats = {
   today_units: Record<string, number>; week_units: Record<string, number>;
 };
 export type Badge = { code: string; emoji: string; title: string };
+export type Quran = {
+  today: number; week: number; week_days: number; total: number; days: number; streak: number; best_streak: number;
+};
+export type Surah = { surah: number; name: string; ayat: number; done: number };
+export type Hifz = {
+  surahs_total: number; surahs_done: number; ayat_total: number; ayat_done: number; pct: number;
+  today_ayat: number; week_ayat: number; current: Surah | null; surahs: Surah[];
+};
 /** The next video to watch, with its playlist. */
 export type Current = NextVideo & { playlist: Playlist };
 
@@ -43,13 +51,15 @@ export const BTN = {
   progress: '📊 تقدّمي',
   dashboard: '🌐 الداشبورد',
   sync: '🔄 زامن Anki',
+  quran: '📖 الورد',
+  hifz: '📗 الحفظ',
 };
 
 export const MAIN_KB = {
   keyboard: [
     [{ text: BTN.log }, { text: BTN.next }],
     [{ text: BTN.progress }, { text: BTN.dashboard }],
-    [{ text: BTN.sync }],
+    [{ text: BTN.quran }, { text: BTN.hifz }, { text: BTN.sync }],
   ],
   resize_keyboard: true,
   is_persistent: true,
@@ -62,6 +72,8 @@ export const COMMANDS = [
   { command: 'busuu', description: 'Busuu: الفصل والدروس' },
   { command: 'anki', description: 'Anki: راجعت كام كلمة' },
   { command: 'sync', description: 'زامن Anki من الكمبيوتر' },
+  { command: 'quran', description: 'ورد القرآن: قريت كام صفحة' },
+  { command: 'hifz', description: 'حفظ جزء عمّ' },
   { command: 'book', description: 'كتاب Menschen: وصلت صفحة كام' },
   { command: 'dashboard', description: 'لينك الداشبورد' },
   { command: 'undo', description: 'امسح آخر تسجيل' },
@@ -100,6 +112,7 @@ export const days = (n: number) => plural(n, 'يوم', 'يومين', 'أيام',
 export const lessons = (n: number) => plural(n, 'درس', 'درسين', 'دروس', 'درس');
 export const words = (n: number) => plural(n, 'كلمة', 'كلمتين', 'كلمات', 'كلمة');
 export const pages = (n: number) => plural(n, 'صفحة', 'صفحتين', 'صفحات', 'صفحة');
+export const ayat = (n: number) => plural(n, 'آية', 'آيتين', 'آيات', 'آية');
 
 export function fmtMin(total: number): string {
   const m = Math.max(0, Math.round(total));
@@ -276,7 +289,12 @@ export function videoAlready(label: string): string {
   return `👌 <b>${iso(label)}</b> متسجّل إنه خلص قبل كده.`;
 }
 
-export function progress(s: Stats): string {
+export function progress(s: Stats, q?: Quran, h?: Hifz): string {
+  const extra = [q && quranSummaryLine(q), h && hifzSummaryLine(h)].filter(Boolean);
+  return extra.length ? `${germanProgress(s)}\n\n${extra.join('\n')}` : germanProgress(s);
+}
+
+function germanProgress(s: Stats): string {
   const pl = currentPlaylist(s);
   const lines = ['📊 <b>تقدّمك في الألماني</b>', '', `🇩🇪 مستوى A1: ${bar(s.a1_pct)} ${s.a1_pct}%`];
   if (pl) {
@@ -338,6 +356,117 @@ export function syncRequested(pcOnline: boolean): string {
     : '🔄 بعت للكمبيوتر يزامن Anki.\n💻 الكمبيوتر شكله مقفول دلوقتي، فهيزامن أول ما تفتحه ويبعتلك النتيجة.';
 }
 
+// ---------------------------------------------------------------- Quran (wird)
+
+export const QURAN_CHOICES = [1, 2, 3, 5, 10, 20];
+
+export function quranPanel(q: Quran): string {
+  return [
+    '📖 <b>ورد القرآن</b>',
+    q.today > 0 ? `النهارده: ${pages(q.today)} ✅` : 'لسه ماسجّلتش ورد النهارده',
+    q.streak > 0 ? `🔥 الورد ${days(q.streak)} ورا بعض` : '🔥 ابدأ سلسلة الورد النهارده',
+    `آخر 7 أيام: ${pages(q.week)}`,
+    '',
+    'قريت كام صفحة؟',
+  ].join('\n');
+}
+
+export function quranKb(q: Quran) {
+  const nums = QURAN_CHOICES.map((n) => ({ text: String(n), callback_data: `q:${n}` }));
+  const rows: { text: string; callback_data: string }[][] = [nums.slice(0, 3), nums.slice(3), [{ text: '✏️ رقم تاني', callback_data: 'qx' }]];
+  if (q.total > 0) rows.push([{ text: '↩️ امسح آخر تسجيل', callback_data: 'qundo' }]);
+  return { inline_keyboard: rows };
+}
+
+export const typeQuranPages = () => '📖 اكتب عدد الصفحات اللي قريتها (من 1 لـ 604)';
+
+export function quranLogged(n: number, q: Quran, badges: Badge[]): string {
+  return [
+    `✅ اتسجّل: 📖 ${pages(n)}`,
+    '',
+    `النهارده: ${pages(q.today)} · 🔥 ${days(q.streak)} ورا بعض`,
+    `آخر 7 أيام: ${pages(q.week)}`,
+    '',
+    'تقبّل الله 🤲',
+  ].join('\n') + badgesLines(badges);
+}
+
+export function quranUndone(d: { pages: number; day: string } | null): string {
+  return d ? `🗑️ اتمسح من الورد: ${pages(d.pages)} (${esc(d.day)})` : 'مفيش ورد متسجّل أمسحه.';
+}
+
+export function quranAsk(q: Quran): string {
+  const lines = ['📖 <b>ورد القرآن</b>', 'قريت كام صفحة النهارده؟'];
+  if (q.streak > 0) lines.push(`🔥 سلسلة الورد ${days(q.streak)} — متقطعهاش`);
+  return lines.join('\n');
+}
+
+export const quranSummaryLine = (q: Quran) =>
+  `📖 الورد: النهارده ${pages(q.today)} · 🔥 ${days(q.streak)} · آخر 7 أيام ${pages(q.week)}`;
+
+// ---------------------------------------------------------------- Hifz (Juz' 'Amma)
+
+const surahName = (s: { name: string }) => `سورة ${esc(s.name)}`;
+
+export function hifzProgress(h: Hifz): string {
+  return `حافظ ${h.surahs_done} من ${h.surahs_total} سورة · ${ayat(h.ayat_done)} من ${h.ayat_total}\n${bar(h.pct)} ${h.pct}%`;
+}
+
+export function hifzPanel(h: Hifz): string {
+  const lines = ['📗 <b>حفظ جزء عمّ</b>', hifzProgress(h)];
+  if (h.today_ayat) lines.push(`النهارده: ${ayat(h.today_ayat)} ✅`);
+  const c = h.current;
+  lines.push('', c ? `▶️ بتحفظ دلوقتي: <b>${surahName(c)}</b> — ${c.done} من ${c.ayat} آية` : '🤲 ختمت حفظ جزء عمّ!');
+  if (h.ayat_done === 0) lines.push('', '🧭 لو حافظ سور قبل كده، دوس «أنا حافظ لحد سورة…» مرة واحدة.');
+  return lines.join('\n');
+}
+
+export function hifzKb(h: Hifz) {
+  const rows: { text: string; callback_data: string }[][] = [];
+  const c = h.current;
+  if (c) {
+    const left = c.ayat - c.done;
+    const steps = [1, 2, 3, 5].filter((n) => n < left)
+      .map((n) => ({ text: `+${ayat(n)}`, callback_data: `h:a:${c.surah}:${n}` }));
+    if (steps.length) rows.push(steps);
+    rows.push([{ text: `✅ خلصت ${surahName(c)}`, callback_data: `h:f:${c.surah}` }]);
+  }
+  rows.push([{ text: '📋 سورة تانية', callback_data: 'h:pick' }, { text: '🧭 أنا حافظ لحد سورة…', callback_data: 'h:upto' }]);
+  if (h.ayat_done > 0) rows.push([{ text: '↩️ تراجع عن آخر خطوة', callback_data: 'h:undo' }]);
+  return { inline_keyboard: rows };
+}
+
+/** Surah buttons, An-Nas first. kind "s" = pick the surah to memorize, "u" = "I know up to here". */
+export function surahPicker(h: Hifz, kind: 's' | 'u') {
+  const list = [...h.surahs].sort((a, b) => b.surah - a.surah).filter((s) => kind === 'u' || s.done < s.ayat);
+  const buttons = list.map((s) => ({ text: s.name, callback_data: `h:${kind}:${s.surah}` }));
+  const rows: { text: string; callback_data: string }[][] = [];
+  for (let i = 0; i < buttons.length; i += 3) rows.push(buttons.slice(i, i + 3));
+  rows.push([{ text: '↩️ رجوع', callback_data: 'h:open' }]);
+  return { inline_keyboard: rows };
+}
+
+export const pickSurahText = () => '📋 هتحفظ أنهي سورة؟';
+export const uptoText = () => '🧭 حافظ من سورة الناس لحد أنهي سورة؟\n(السور دي هتتعلّم إنها محفوظة، ومش هتتحسب في حفظ النهارده)';
+
+export function hifzLogged(r: { added: number; name: string; finished: boolean }, h: Hifz, badges: Badge[]): string {
+  const lines = [];
+  if (r.added > 0) lines.push(`✅ اتسجّل: 📗 ${ayat(r.added)} من ${surahName(r)}`);
+  if (r.finished) lines.push(`🎉 خلصت حفظ ${surahName(r)}! بارك الله فيك`);
+  lines.push('', hifzProgress(h));
+  if (h.current) lines.push(`▶️ الجاي: ${surahName(h.current)} — ${h.current.done} من ${h.current.ayat} آية`);
+  return lines.join('\n') + badgesLines(badges);
+}
+
+export const hifzUptoDone = (name: string, h: Hifz, badges: Badge[]) =>
+  `🧭 تمام، اتسجّل إنك حافظ من سورة الناس لحد ${surahName({ name })}.\n\n${hifzProgress(h)}` + badgesLines(badges);
+
+export const hifzUndone = (d: { ayat: number; name: string } | null) =>
+  d ? `↩️ اتشال: ${ayat(d.ayat)} من ${surahName(d)}` : 'مفيش حاجة أتراجع عنها.';
+
+export const hifzSummaryLine = (h: Hifz) =>
+  `📗 الحفظ: ${h.surahs_done} من ${h.surahs_total} سورة (${h.pct}%)${h.current ? ` · بتحفظ ${surahName(h.current)}` : ''}`;
+
 export const pcStillOff = () =>
   '💻 الكمبيوتر لسه مارادش على طلب المزامنة (شكله مقفول). أول ما تفتحه هيزامن Anki ويبعتلك.';
 
@@ -367,7 +496,7 @@ export function pcLink(url: string): string {
   ].join('\n');
 }
 
-export function weekly(s: Stats): string {
+export function weekly(s: Stats, q?: Quran, h?: Hifz): string {
   const pl = currentPlaylist(s);
   const lines = [
     '📅 <b>تقرير الأسبوع</b>',
@@ -387,6 +516,10 @@ export function weekly(s: Stats): string {
   if (parts.length) lines.push(parts.join(' · '));
   if (pl) lines.push(`📺 ${iso(pl.title)}: ${pl.done}/${pl.total}`);
   lines.push(`🇩🇪 A1: ${s.a1_pct}%`, `🔥 السلسلة: ${streakLine(s.streak)}`, '', cheer(s.week_minutes));
+  const quran = [];
+  if (q && q.total > 0) quran.push(`📖 الورد: ${pages(q.week)} في ${q.week_days} من 7 أيام`);
+  if (h && h.week_ayat > 0) quran.push(`📗 الحفظ: ${ayat(h.week_ayat)} الأسبوع ده`);
+  if (quran.length) lines.push('', ...quran);
   return lines.join('\n');
 }
 
@@ -527,6 +660,7 @@ export function badNumber(kind: string, max: number): string {
   if (kind === 'anki') return `الرقم لازم يكون من 1 لـ ${max} كلمة.`;
   if (kind === 'book') return `رقم الصفحة لازم يكون من 1 لـ ${max}.`;
   if (kind === 'busuu_chapter') return `رقم الفصل لازم يكون من 1 لـ ${max}.`;
+  if (kind === 'quran') return `الرقم لازم يكون من 1 لـ ${max}.`;
   return badMinutes();
 }
 

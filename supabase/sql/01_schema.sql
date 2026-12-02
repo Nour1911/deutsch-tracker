@@ -71,6 +71,37 @@ create table if not exists public.busuu_chapters (
   lessons_total int not null check (lessons_total between 1 and 50)
 );
 
+-- Quran: daily reading (wird, pages) and memorizing (hifz) Juz' 'Amma.
+-- Kept apart from the German study stats on purpose.
+create table if not exists public.quran_log (
+  id         bigint generated always as identity primary key,
+  day        date not null,
+  pages      int  not null check (pages between 1 and 604),
+  origin     text not null default 'bot' check (origin in ('bot', 'dashboard')),
+  created_at timestamptz not null default now()
+);
+create index if not exists quran_log_day_idx on public.quran_log(day);
+
+create table if not exists public.quran_surahs (
+  surah        int primary key check (surah between 1 and 114),
+  name_ar      text not null,
+  ayat         int  not null check (ayat > 0),
+  sort         int  not null,                 -- suggested memorizing order (An-Nas first)
+  ayat_done    int  not null default 0,
+  memorized_at timestamptz,
+  check (ayat_done between 0 and ayat)
+);
+
+create table if not exists public.hifz_log (
+  id         bigint generated always as identity primary key,
+  day        date not null,
+  surah      int  not null references public.quran_surahs(surah),
+  ayat       int  not null check (ayat between 1 and 300),
+  origin     text not null default 'bot' check (origin in ('bot', 'dashboard')),
+  created_at timestamptz not null default now()
+);
+create index if not exists hifz_log_day_idx on public.hifz_log(day);
+
 create table if not exists public.badge_defs (
   code      text primary key,
   emoji     text not null,
@@ -82,7 +113,8 @@ create table if not exists public.badge_defs (
 );
 alter table public.badge_defs drop constraint if exists badge_defs_kind_check;
 alter table public.badge_defs add constraint badge_defs_kind_check
-  check (kind in ('days', 'streak', 'hours', 'a1_pct', 'playlist_pct', 'busuu_pct', 'anki_cards', 'book_pct'));
+  check (kind in ('days', 'streak', 'hours', 'a1_pct', 'playlist_pct', 'busuu_pct', 'anki_cards', 'book_pct',
+                  'quran_streak', 'quran_pages', 'hifz_pct'));
 
 create table if not exists public.badges_earned (
   code      text primary key references public.badge_defs(code) on delete cascade,
@@ -101,7 +133,8 @@ do $$
 declare t text;
 begin
   foreach t in array array['app_settings', 'sources', 'playlists', 'videos', 'activity',
-                           'badge_defs', 'badges_earned', 'reminders_sent', 'busuu_chapters'] loop
+                           'badge_defs', 'badges_earned', 'reminders_sent', 'busuu_chapters', 'quran_log',
+                           'quran_surahs', 'hifz_log'] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('revoke all on table public.%I from anon, authenticated', t);
     execute format('grant all on table public.%I to service_role', t);
@@ -158,6 +191,70 @@ as $$
     'pct',         round(coalesce((select max(ref) from activity where source = 'book' and unit = 'page'), 0)::numeric
                          / cfg.total * 100, 1))
   from cfg;
+$$;
+
+-- Quran wird: pages per day and a streak of its own.
+create or replace function public.quran_stats(p_today date)
+returns jsonb
+language sql stable
+set search_path = public
+as $$
+with days as (
+  select distinct day from quran_log where day <= p_today
+), grp as (
+  select day, day - (row_number() over (order by day))::int as g from days
+), runs as (
+  select max(day) as e, count(*)::int as n from grp group by g
+), tot as (
+  select coalesce(sum(pages), 0)::int as total,
+         coalesce(sum(pages) filter (where day = p_today), 0)::int as today,
+         coalesce(sum(pages) filter (where day between p_today - 6 and p_today), 0)::int as week,
+         count(distinct day) filter (where day between p_today - 6 and p_today)::int as week_days,
+         count(distinct day)::int as days
+  from quran_log where day <= p_today
+)
+select jsonb_build_object(
+  'today',       tot.today,
+  'week',        tot.week,
+  'week_days',   tot.week_days,
+  'total',       tot.total,
+  'days',        tot.days,
+  'streak',      coalesce((select n from runs where e >= p_today - 1 order by e desc limit 1), 0),
+  'best_streak', coalesce((select max(n) from runs), 0),
+  'daily',       (select jsonb_agg(jsonb_build_object('day', d::date,
+                    'pages', coalesce((select sum(pages) from quran_log q where q.day = d::date), 0)::int) order by d)
+                  from generate_series((p_today - 13)::timestamp, p_today::timestamp, interval '1 day') d),
+  'recent',      coalesce((select jsonb_agg(to_jsonb(r) order by r.id desc)
+                           from (select id, day, pages, origin from quran_log order by id desc limit 10) r), '[]'::jsonb))
+from tot;
+$$;
+
+-- Hifz (Juz' 'Amma): ayat memorized per surah, and the surah you're on now
+-- (the one you picked, else a started one, else the next in the suggested order).
+create or replace function public.hifz_stats(p_today date)
+returns jsonb
+language sql stable
+set search_path = public
+as $$
+with cur as (
+  select s.* from quran_surahs s
+  where s.ayat_done < s.ayat
+  order by (s.surah = coalesce((select (value->>'current')::int from app_settings where key = 'hifz'), -1)) desc,
+           (s.ayat_done > 0) desc, s.sort
+  limit 1
+)
+select jsonb_build_object(
+  'surahs_total', (select count(*) from quran_surahs)::int,
+  'surahs_done',  (select count(*) from quran_surahs where ayat_done = ayat)::int,
+  'ayat_total',   coalesce((select sum(ayat) from quran_surahs), 0)::int,
+  'ayat_done',    coalesce((select sum(ayat_done) from quran_surahs), 0)::int,
+  'pct',          coalesce((select round(sum(ayat_done)::numeric / nullif(sum(ayat), 0) * 100, 1) from quran_surahs), 0),
+  'today_ayat',   coalesce((select sum(ayat) from hifz_log where day = p_today), 0)::int,
+  'week_ayat',    coalesce((select sum(ayat) from hifz_log where day between p_today - 6 and p_today), 0)::int,
+  'current',      (select jsonb_build_object('surah', surah, 'name', name_ar, 'ayat', ayat, 'done', ayat_done) from cur),
+  'surahs',       coalesce((select jsonb_agg(jsonb_build_object('surah', surah, 'name', name_ar, 'ayat', ayat,
+                                                                'done', ayat_done) order by surah)
+                            from quran_surahs), '[]'::jsonb));
 $$;
 
 create or replace function public.stats_core(p_today date)
@@ -251,6 +348,8 @@ set search_path = public
 as $$
 declare
   s jsonb := stats_core(p_today);
+  q jsonb := quran_stats(p_today);
+  hz jsonb := hifz_stats(p_today);
   result jsonb;
 begin
   with eligible as (
@@ -268,6 +367,9 @@ begin
             when 'busuu_pct'  then (s->'busuu'->>'pct')::numeric >= d.threshold
             when 'anki_cards' then (s->'anki'->>'cards_total')::numeric >= d.threshold
             when 'book_pct'   then (s->'book'->>'pct')::numeric >= d.threshold
+            when 'quran_streak'  then greatest((q->>'streak')::numeric, (q->>'best_streak')::numeric) >= d.threshold
+            when 'quran_pages'   then (q->>'total')::numeric >= d.threshold
+            when 'hifz_pct'      then (hz->>'pct')::numeric >= d.threshold
             else false
           end
   ), ins as (
@@ -441,6 +543,145 @@ begin
 end;
 $$;
 
+-- Quran: log pages read (today, or a day in the last week).
+create or replace function public.quran_log_pages(p_today date, p_pages int, p_origin text default 'bot', p_day date default null)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  v_day date := coalesce(p_day, p_today);
+  v_id  bigint;
+begin
+  if p_pages < 1 or p_pages > 604 then
+    raise exception 'quran: pages must be between 1 and 604';
+  end if;
+  if v_day > p_today or v_day < p_today - 7 then
+    raise exception 'quran: day out of range: %', v_day;
+  end if;
+  insert into quran_log(day, pages, origin) values (v_day, p_pages, p_origin) returning id into v_id;
+  return jsonb_build_object('id', v_id, 'pages', p_pages, 'day', v_day,
+                            'new_badges', check_badges(p_today), 'quran', quran_stats(p_today));
+end;
+$$;
+
+create or replace function public.quran_undo(p_today date, p_id bigint default null)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  r quran_log%rowtype;
+begin
+  select * into r from quran_log where p_id is null or id = p_id order by id desc limit 1;
+  if not found then
+    return jsonb_build_object('deleted', null, 'quran', quran_stats(p_today));
+  end if;
+  delete from quran_log where id = r.id;
+  return jsonb_build_object('deleted', jsonb_build_object('id', r.id, 'day', r.day, 'pages', r.pages),
+                            'quran', quran_stats(p_today));
+end;
+$$;
+
+-- Hifz: add memorized ayat to a surah (capped at its length). p_ayat = null finishes the surah.
+create or replace function public.hifz_add(p_today date, p_surah int, p_ayat int default null, p_origin text default 'bot')
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  s quran_surahs%rowtype;
+  n int;
+begin
+  select * into s from quran_surahs where surah = p_surah for update;
+  if not found then
+    raise exception 'hifz: surah % is not in the list', p_surah;
+  end if;
+  n := least(coalesce(p_ayat, s.ayat), s.ayat - s.ayat_done);
+  if n <= 0 then
+    return jsonb_build_object('added', 0, 'surah', p_surah, 'name', s.name_ar, 'finished', true,
+                              'new_badges', '[]'::jsonb, 'hifz', hifz_stats(p_today));
+  end if;
+  update quran_surahs
+     set ayat_done = ayat_done + n,
+         memorized_at = case when ayat_done + n = ayat then now() else memorized_at end
+   where surah = p_surah;
+  insert into hifz_log(day, surah, ayat, origin) values (p_today, p_surah, n, p_origin);
+  return jsonb_build_object('added', n, 'surah', p_surah, 'name', s.name_ar, 'finished', s.ayat_done + n = s.ayat,
+                            'new_badges', check_badges(p_today), 'hifz', hifz_stats(p_today));
+end;
+$$;
+
+-- Hifz: the surah you're working on now (null = follow the suggested order).
+create or replace function public.hifz_set_current(p_today date, p_surah int)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+begin
+  if p_surah is not null and not exists (select 1 from quran_surahs where surah = p_surah) then
+    raise exception 'hifz: surah % is not in the list', p_surah;
+  end if;
+  insert into app_settings(key, value) values ('hifz', jsonb_build_object('current', p_surah))
+  on conflict (key) do update set value = app_settings.value || jsonb_build_object('current', p_surah), updated_at = now();
+  return hifz_stats(p_today);
+end;
+$$;
+
+-- Hifz starting point: "I already know from An-Nas back to surah N" (not counted as today's work).
+create or replace function public.hifz_upto(p_today date, p_surah int)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+begin
+  if not exists (select 1 from quran_surahs where surah = p_surah) then
+    raise exception 'hifz: surah % is not in the list', p_surah;
+  end if;
+  update quran_surahs set ayat_done = ayat, memorized_at = coalesce(memorized_at, now())
+   where surah >= p_surah and ayat_done < ayat;
+  return jsonb_build_object('new_badges', check_badges(p_today), 'hifz', hifz_stats(p_today));
+end;
+$$;
+
+-- Hifz: set one surah as fully memorized or not memorized at all (dashboard taps).
+create or replace function public.hifz_set_surah(p_today date, p_surah int, p_memorized boolean, p_origin text default 'dashboard')
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+begin
+  if p_memorized then
+    return hifz_add(p_today, p_surah, null, p_origin);
+  end if;
+  update quran_surahs set ayat_done = 0, memorized_at = null where surah = p_surah;
+  delete from hifz_log where surah = p_surah and day = p_today;
+  return jsonb_build_object('added', 0, 'new_badges', '[]'::jsonb, 'hifz', hifz_stats(p_today));
+end;
+$$;
+
+-- Hifz: undo the last logged step.
+create or replace function public.hifz_undo(p_today date)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  r hifz_log%rowtype;
+  v_name text;
+begin
+  select * into r from hifz_log order by id desc limit 1;
+  if not found then
+    return jsonb_build_object('deleted', null, 'hifz', hifz_stats(p_today));
+  end if;
+  update quran_surahs set ayat_done = greatest(ayat_done - r.ayat, 0), memorized_at = null
+   where surah = r.surah returning name_ar into v_name;
+  delete from hifz_log where id = r.id;
+  return jsonb_build_object('deleted', jsonb_build_object('surah', r.surah, 'name', v_name, 'ayat', r.ayat, 'day', r.day),
+                            'hifz', hifz_stats(p_today));
+end;
+$$;
+
 -- Workbook: the page you reached (time is estimated from the pages since last time).
 create or replace function public.book_log(p_today date, p_page int, p_origin text default 'bot')
 returns jsonb
@@ -533,6 +774,8 @@ language sql stable
 set search_path = public
 as $$
 select stats_core(p_today) || jsonb_build_object(
+  'quran', quran_stats(p_today),
+  'hifz', hifz_stats(p_today),
   'videos', coalesce((select jsonb_agg(jsonb_build_object(
                 'playlist', playlist, 'pos', pos, 'youtube_id', youtube_id, 'label', label,
                 'lektion', lektion, 'minutes', minutes, 'done', done_at is not null,
@@ -607,7 +850,9 @@ begin
       and p.proname in ('stats_core', 'check_badges', 'log_activity', 'set_video_done', 'undo_activity',
                         'dashboard_state', 'claim_reminder', 'release_reminder', 'get_setting', 'set_setting',
                         'busuu_state', 'book_state', 'setting_num', 'busuu_log', 'busuu_set_total',
-                        'busuu_set_chapter', 'anki_log', 'book_log', 'anki_sync')
+                        'busuu_set_chapter', 'anki_log', 'book_log', 'anki_sync',
+                        'quran_stats', 'quran_log_pages', 'quran_undo', 'hifz_stats', 'hifz_add',
+                        'hifz_set_current', 'hifz_upto', 'hifz_set_surah', 'hifz_undo')
   loop
     execute format('revoke all on function %s from public, anon, authenticated', f.sig);
     execute format('grant execute on function %s to service_role', f.sig);
@@ -695,10 +940,32 @@ insert into public.badge_defs (code, emoji, title_ar, kind, threshold, ref, sort
   ('anki_2500',   '🧠', '2500 كلمة في Anki',         'anki_cards', 2500, null, 22),
   ('book_25',     '📘', 'ربع كتاب التمارين',          'book_pct',     25, null, 23),
   ('book_50',     '📘', 'نص كتاب التمارين',           'book_pct',     50, null, 24),
-  ('book_100',    '📘', 'خلصت كتاب التمارين',         'book_pct',    100, null, 25)
+  ('book_100',    '📘', 'خلصت كتاب التمارين',         'book_pct',    100, null, 25),
+  ('quran_first', '📖', 'أول يوم ورد',                'quran_pages',    1, null, 26),
+  ('quran_7',     '🌙', 'أسبوع ورد من غير ما تقطع',   'quran_streak',   7, null, 27),
+  ('quran_30',    '🌟', 'شهر ورد من غير ما تقطع',     'quran_streak',  30, null, 28),
+  ('quran_100',   '📖', '100 صفحة قرآن',              'quran_pages',  100, null, 29),
+  ('hifz_25',     '📗', 'ربع جزء عمّ حفظ',            'hifz_pct',      25, null, 30),
+  ('hifz_50',     '📗', 'نص جزء عمّ حفظ',             'hifz_pct',      50, null, 31),
+  ('hifz_75',     '📗', 'تلات تربع جزء عمّ حفظ',      'hifz_pct',      75, null, 32),
+  ('hifz_100',    '🤲', 'ختمت حفظ جزء عمّ',           'hifz_pct',     100, null, 33)
 on conflict (code) do update set
   emoji = excluded.emoji, title_ar = excluded.title_ar, kind = excluded.kind,
   threshold = excluded.threshold, ref = excluded.ref, sort = excluded.sort;
+
+-- Juz' 'Amma (surahs 78-114, 564 ayat). sort = suggested order: An-Nas first, An-Naba last.
+insert into public.quran_surahs (surah, name_ar, ayat, sort) values
+  (78, 'النبأ', 40, 37), (79, 'النازعات', 46, 36), (80, 'عبس', 42, 35), (81, 'التكوير', 29, 34),
+  (82, 'الانفطار', 19, 33), (83, 'المطففين', 36, 32), (84, 'الانشقاق', 25, 31), (85, 'البروج', 22, 30),
+  (86, 'الطارق', 17, 29), (87, 'الأعلى', 19, 28), (88, 'الغاشية', 26, 27), (89, 'الفجر', 30, 26),
+  (90, 'البلد', 20, 25), (91, 'الشمس', 15, 24), (92, 'الليل', 21, 23), (93, 'الضحى', 11, 22),
+  (94, 'الشرح', 8, 21), (95, 'التين', 8, 20), (96, 'العلق', 19, 19), (97, 'القدر', 5, 18),
+  (98, 'البينة', 8, 17), (99, 'الزلزلة', 8, 16), (100, 'العاديات', 11, 15), (101, 'القارعة', 11, 14),
+  (102, 'التكاثر', 8, 13), (103, 'العصر', 3, 12), (104, 'الهمزة', 9, 11), (105, 'الفيل', 5, 10),
+  (106, 'قريش', 4, 9), (107, 'الماعون', 7, 8), (108, 'الكوثر', 3, 7), (109, 'الكافرون', 6, 6),
+  (110, 'النصر', 3, 5), (111, 'المسد', 5, 4), (112, 'الإخلاص', 4, 3), (113, 'الفلق', 5, 2),
+  (114, 'الناس', 6, 1)
+on conflict (surah) do update set name_ar = excluded.name_ar, ayat = excluded.ayat, sort = excluded.sort;
 
 insert into public.app_settings (key, value) values
   ('reminder_times',    '{"morning": "10:00", "evening": "18:30"}'::jsonb),

@@ -209,6 +209,21 @@ table.data th { color: var(--ink-2); font-weight: 600; }
 .chip.done { background: var(--accent); border-color: var(--accent); color: #fff; }
 .chip.next { border: 2px solid var(--accent); font-weight: 650; }
 
+/* Quran */
+.halves { display: grid; gap: 20px; grid-template-columns: 1fr; }
+@media (min-width: 760px) { .halves { grid-template-columns: 1fr 1fr; } }
+.half h3 { font-size: .95rem; margin: 0 0 10px; }
+.picker.flat { padding-inline-start: 0; margin-top: 10px; }
+.strip { display: flex; align-items: flex-end; gap: 3px; height: 40px; margin-top: 12px; direction: ltr; }
+.strip span { flex: 1; max-width: 18px; background: var(--grid); border-radius: 3px 3px 0 0; }
+.strip span.on { background: var(--accent); }
+.current { margin: 10px 0; }
+.current .actions { margin-top: 6px; display: flex; gap: 6px; flex-wrap: wrap; }
+.surahs { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+.surahs .chip { min-width: 0; padding: 4px 10px; font-size: .85rem; }
+.chip.part { border-color: var(--accent); border-style: dashed; }
+.quran .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
 /* Badges */
 .badges { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 8px; }
 .badge { border: 1px solid var(--border); border-radius: 12px; padding: 10px; text-align: center; font-size: .85rem; }

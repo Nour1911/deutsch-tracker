@@ -101,9 +101,13 @@ async function onText(text: string, chatId: string, today: string, deps: Deps): 
   if (text === T.BTN.log || cmd === '/log') return showSourcePicker(deps, chatId, today);
   if (text === T.BTN.next || cmd === '/next') return showNext(deps, chatId, today);
   if (text === T.BTN.progress || cmd === '/progress') {
-    await send(deps, chatId, T.progress(await stats(deps, today)), { reply_markup: T.MAIN_KB });
+    const q = await deps.rpc('quran_stats', { p_today: today });
+    const h = await deps.rpc('hifz_stats', { p_today: today });
+    await send(deps, chatId, T.progress(await stats(deps, today), q, h), { reply_markup: T.MAIN_KB });
     return;
   }
+  if (text === T.BTN.quran || cmd === '/quran') return showQuran(deps, chatId, today);
+  if (text === T.BTN.hifz || cmd === '/hifz') return showHifz(deps, chatId, today);
   if (text === T.BTN.dashboard || cmd === '/dashboard') return showDashboardLink(deps, chatId, false);
   if (cmd === '/newlink') return showDashboardLink(deps, chatId, true);
   if (cmd === '/pclink') {
@@ -130,7 +134,7 @@ async function onText(text: string, chatId: string, today: string, deps: Deps): 
 }
 
 // A typed number answers the last question the bot asked (within 30 minutes).
-type Pending = { kind: 'minutes' | 'anki' | 'book' | 'busuu_chapter'; source?: string; at: string };
+type Pending = { kind: 'minutes' | 'anki' | 'book' | 'busuu_chapter' | 'quran'; source?: string; at: string };
 
 async function setPending(deps: Deps, kind: Pending['kind'], source?: string) {
   await deps.rpc('set_setting', { p_key: 'pending_log', p_value: { kind, source, at: deps.now().toISOString() } });
@@ -157,6 +161,11 @@ async function onTypedNumber(p: Pending, n: number, chatId: string, today: strin
     await clearPending(deps);
     return logAnki(deps, chatId, today, n);
   }
+  if (p.kind === 'quran') {
+    if (!Number.isInteger(n) || n < 1 || n > 604) return void (await send(deps, chatId, T.badNumber('quran', 604)));
+    await clearPending(deps);
+    return logQuran(deps, chatId, today, n);
+  }
   const s = await stats(deps, today);
   if (p.kind === 'book') {
     if (n < 1 || n > s.book.pages_total) return void (await send(deps, chatId, T.badNumber('book', s.book.pages_total)));
@@ -174,7 +183,7 @@ async function onTypedNumber(p: Pending, n: number, chatId: string, today: strin
 }
 
 async function onCallback(data: string, msgId: number | undefined, chatId: string, today: string, deps: Deps) {
-  const [kind, a, b] = data.split(':');
+  const [kind, a, b, c] = data.split(':');
   switch (kind) {
     case 'log':
       return showSourcePicker(deps, chatId, today);
@@ -232,6 +241,23 @@ async function onCallback(data: string, msgId: number | undefined, chatId: strin
       return edit(deps, chatId, msgId, T.typeAnki());
     case 'aksync':
       return requestPcSync(deps, chatId);
+    // Quran wird: q:<pages>, qx = type pages, qundo, qopen
+    case 'q': {
+      const n = Number(a);
+      if (!Number.isInteger(n) || n < 1 || n > 604) return;
+      return logQuran(deps, chatId, today, n, msgId);
+    }
+    case 'qx':
+      await setPending(deps, 'quran');
+      return edit(deps, chatId, msgId, T.typeQuranPages());
+    case 'h':
+      return onHifzCallback(a, Number(b), Number(c), msgId, chatId, today, deps);
+    case 'qundo': {
+      const r = await deps.rpc('quran_undo', { p_today: today });
+      return edit(deps, chatId, msgId, T.quranUndone(r.deleted));
+    }
+    case 'qopen':
+      return showQuran(deps, chatId, today);
     // Workbook: bk:<page reached>
     case 'bk': {
       const page = Number(a);
@@ -275,6 +301,61 @@ async function requestPcSync(deps: Deps, chatId: string) {
   const seen = await deps.rpc('get_setting', { p_key: 'pc_seen' });
   const online = typeof seen?.at === 'string' && deps.now().getTime() - Date.parse(seen.at) < PC_ONLINE_MS;
   await send(deps, chatId, T.syncRequested(online), { reply_markup: T.MAIN_KB });
+}
+
+async function showQuran(deps: Deps, chatId: string, today: string, editId?: number) {
+  const q: T.Quran = await deps.rpc('quran_stats', { p_today: today });
+  const extra = { reply_markup: T.quranKb(q) };
+  return editId ? edit(deps, chatId, editId, T.quranPanel(q), extra) : send(deps, chatId, T.quranPanel(q), extra);
+}
+
+async function logQuran(deps: Deps, chatId: string, today: string, n: number, msgId?: number) {
+  const r = await deps.rpc('quran_log_pages', { p_today: today, p_pages: n, p_origin: 'bot' });
+  const text = T.quranLogged(n, r.quran, r.new_badges);
+  return msgId ? edit(deps, chatId, msgId, text) : send(deps, chatId, text, { reply_markup: T.MAIN_KB });
+}
+
+async function showHifz(deps: Deps, chatId: string, today: string, editId?: number) {
+  const h: T.Hifz = await deps.rpc('hifz_stats', { p_today: today });
+  const extra = { reply_markup: T.hifzKb(h) };
+  return editId ? edit(deps, chatId, editId, T.hifzPanel(h), extra) : send(deps, chatId, T.hifzPanel(h), extra);
+}
+
+// h:open | h:a:<surah>:<ayat> | h:f:<surah> | h:pick | h:s:<surah> | h:upto | h:u:<surah> | h:undo
+async function onHifzCallback(sub: string, surah: number, n: number, msgId: number | undefined, chatId: string, today: string, deps: Deps) {
+  const h: T.Hifz = await deps.rpc('hifz_stats', { p_today: today });
+  const known = h.surahs.some((s) => s.surah === surah);
+  switch (sub) {
+    case 'open':
+      return showHifz(deps, chatId, today, msgId);
+    case 'a':
+    case 'f': {
+      // only the surah currently shown; an old message just shows the panel again
+      if (!known || h.current?.surah !== surah) return showHifz(deps, chatId, today, msgId);
+      if (sub === 'a' && (!Number.isInteger(n) || n < 1 || n > 300)) return;
+      const r = await deps.rpc('hifz_add', { p_today: today, p_surah: surah, p_ayat: sub === 'a' ? n : null, p_origin: 'bot' });
+      return edit(deps, chatId, msgId, T.hifzLogged(r, r.hifz, r.new_badges), { reply_markup: T.hifzKb(r.hifz) });
+    }
+    case 'pick':
+      return edit(deps, chatId, msgId, T.pickSurahText(), { reply_markup: T.surahPicker(h, 's') });
+    case 'upto':
+      return edit(deps, chatId, msgId, T.uptoText(), { reply_markup: T.surahPicker(h, 'u') });
+    case 's': {
+      if (!known) return;
+      const after = await deps.rpc('hifz_set_current', { p_today: today, p_surah: surah });
+      return edit(deps, chatId, msgId, T.hifzPanel(after), { reply_markup: T.hifzKb(after) });
+    }
+    case 'u': {
+      if (!known) return;
+      const r = await deps.rpc('hifz_upto', { p_today: today, p_surah: surah });
+      const name = h.surahs.find((s) => s.surah === surah)!.name;
+      return edit(deps, chatId, msgId, T.hifzUptoDone(name, r.hifz, r.new_badges), { reply_markup: T.hifzKb(r.hifz) });
+    }
+    case 'undo': {
+      const r = await deps.rpc('hifz_undo', { p_today: today });
+      return edit(deps, chatId, msgId, T.hifzUndone(r.deleted), { reply_markup: T.hifzKb(r.hifz) });
+    }
+  }
 }
 
 async function showBusuu(deps: Deps, chatId: string, today: string, editId?: number) {
@@ -385,6 +466,7 @@ async function onTick(req: Request, deps: Deps): Promise<Response> {
     due.push('evening');
     if (c.weekday === weeklyDay) due.push('weekly');
   }
+  if (inWindow(c.minutes, times.quran)) due.push('quran');
 
   const sent: string[] = [];
 
@@ -424,7 +506,13 @@ async function sendReminder(kind: string, deps: Deps, today: string) {
   } else if (kind === 'weekly') {
     const url = await dashboardUrlWithToken(deps, false);
     const extra = url ? { reply_markup: { inline_keyboard: [[{ text: '🌐 افتح الداشبورد', url }]] } } : {};
-    await send(deps, chatId, T.weekly(s), extra);
+    const q = await deps.rpc('quran_stats', { p_today: today });
+    const h = await deps.rpc('hifz_stats', { p_today: today });
+    await send(deps, chatId, T.weekly(s, q, h), extra);
+  } else if (kind === 'quran') {
+    // only asks if nothing was logged today
+    const q: T.Quran = await deps.rpc('quran_stats', { p_today: today });
+    if (q.today === 0) await send(deps, chatId, T.quranAsk(q), { reply_markup: T.quranKb(q) });
   }
 }
 
@@ -552,6 +640,31 @@ async function onApi(req: Request, path: string, deps: Deps): Promise<Response> 
       await send(deps, deps.env.ownerChatId, T.ANKI_PROBLEMS[kind]).catch((e) => deps.log('anki problem msg failed', errMsg(e)));
     }
     return json({ ok: true }, 200, headers);
+  } else if (path === '/api/quran') {
+    if (!isInt(body.pages, 1, 604)) return json({ error: 'bad input' }, 400, headers);
+    r = await deps.rpc('quran_log_pages', { p_today: today, p_pages: body.pages, p_origin: 'dashboard' });
+  } else if (path === '/api/hifz') {
+    // {surah, ayat} add ayat | {surah, memorized: bool} set a whole surah | {upto} | {current}
+    const h: T.Hifz = await deps.rpc('hifz_stats', { p_today: today });
+    const known = (n: unknown) => h.surahs.some((s) => s.surah === n);
+    if (body.upto !== undefined) {
+      if (!known(body.upto)) return json({ error: 'bad input' }, 400, headers);
+      r = await deps.rpc('hifz_upto', { p_today: today, p_surah: body.upto });
+    } else if (body.current !== undefined) {
+      if (!known(body.current)) return json({ error: 'bad input' }, 400, headers);
+      await deps.rpc('hifz_set_current', { p_today: today, p_surah: body.current });
+    } else if (known(body.surah) && typeof body.memorized === 'boolean') {
+      r = await deps.rpc('hifz_set_surah', { p_today: today, p_surah: body.surah, p_memorized: body.memorized, p_origin: 'dashboard' });
+    } else if (known(body.surah) && isInt(body.ayat, 1, 300)) {
+      r = await deps.rpc('hifz_add', { p_today: today, p_surah: body.surah, p_ayat: body.ayat, p_origin: 'dashboard' });
+    } else {
+      return json({ error: 'bad input' }, 400, headers);
+    }
+  } else if (path === '/api/hifz-undo') {
+    await deps.rpc('hifz_undo', { p_today: today });
+  } else if (path === '/api/quran-undo') {
+    if (!isInt(body.id, 1, Number.MAX_SAFE_INTEGER)) return json({ error: 'bad input' }, 400, headers);
+    await deps.rpc('quran_undo', { p_today: today, p_id: body.id });
   } else if (path === '/api/video') {
     const pos = Number(body.pos);
     if (typeof body.playlist !== 'string' || !Number.isInteger(pos) || typeof body.done !== 'boolean') {
@@ -583,9 +696,10 @@ async function stats(deps: Deps, today: string): Promise<Stats> {
   return await deps.rpc('stats_core', { p_today: today });
 }
 
-async function reminderTimes(deps: Deps): Promise<{ morning: string; evening: string }> {
+async function reminderTimes(deps: Deps): Promise<{ morning: string; evening: string; quran: string }> {
   const t = await deps.rpc('get_setting', { p_key: 'reminder_times' });
-  return { morning: t?.morning ?? '10:00', evening: t?.evening ?? '18:30' };
+  const evening = t?.evening ?? '18:30';
+  return { morning: t?.morning ?? '10:00', evening, quran: t?.quran ?? evening };
 }
 
 function send(deps: Deps, chatId: string, text: string, extra: Record<string, unknown> = {}) {
