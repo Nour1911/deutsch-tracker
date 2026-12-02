@@ -96,6 +96,8 @@ async function onText(text: string, chatId: string, today: string, deps: Deps): 
   if (cmd === '/start' || cmd === '/help') {
     const times = await reminderTimes(deps);
     await send(deps, chatId, T.welcome(times), { reply_markup: T.MAIN_KB });
+    // keep Telegram's command menu in sync with this version of the bot
+    await deps.tg.call('setMyCommands', { commands: T.COMMANDS }).catch((e) => deps.log('setMyCommands failed', errMsg(e)));
     return;
   }
   if (text === T.BTN.log || cmd === '/log') return showSourcePicker(deps, chatId, today);

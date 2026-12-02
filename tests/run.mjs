@@ -210,6 +210,8 @@ await test('/start shows the welcome and the main keyboard with your reminder ti
   assert.match(m.text, /10:00/);
   assert.match(m.text, /18:30/);
   assert.deepEqual(m.reply_markup, T.MAIN_KB);
+  const cmds = tg.calls.find((c) => c.method === 'setMyCommands');
+  assert.ok(cmds && cmds.body.commands.some((c) => c.command === 'hifz'), 'command menu refreshed');
 });
 
 await test('log flow (minutes): source → minutes → saved', async () => {

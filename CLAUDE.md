@@ -6,7 +6,14 @@
   - `npm run check-secrets` بيتشغّل لوحده قبل أي commit (hook محلي).
   - الأسرار مكانها Supabase Edge Function Secrets وVault بس.
 - **قبل ما تقول "خلص":** شغّل `npm test` (Postgres حقيقي في الذاكرة + تليجرام وهمي)، و`npm run dev` عشان تشوف الداشبورد.
-- **تشغيل SQL ونشر الـ Edge Function:** المستخدم بيعملهم بنفسه. اكتب الأوامر واشرح الخطوات.
+- **تشغيل SQL ونشر الـ Edge Function:** في المشروع ده Claude بيعملهم بنفسه، وده استثناء دايم بقرار المستخدم يوم 2/12. شغل خضار القاعدة فيه زي ما هي.
+  - شغّل الـ SQL بالأمر: `npx.cmd supabase@3.5.0 db query --remote=<ref> -f supabase/sql/01_schema.sql --yes`
+  - انشر بالأمر: `npx.cmd supabase@3.5.0 functions deploy bot --remote=<ref> --use-api --no-verify-jwt --yes`
+  - الـ `<ref>` موجود في ذاكرة Claude، ومش بيتكتب في الريبو.
+  - **قبل أي SQL أو نشر (طلب المستخدم):** اتأكد إن الحساب حساب Nour.
+    - `npx.cmd supabase@3.5.0 orgs list` لازم يرجّع organization المستخدم الشخصية بس. الـ id بتاعها في الذاكرة.
+    - و`git remote get-url origin` لازم يكون على `Nour1911`.
+    - لو ظهر أي حساب تاني: وقّف واسأل.
   - في PowerShell استخدم `npx.cmd`، مش `npx` (سكربتات الـ .ps1 ممنوعة على الجهاز ده).
 - **ملف `01_schema.sql` هو المرجع الوحيد لقاعدة البيانات:** أي تغيير يتعمل فيه بشكل ينفع يتشغّل أكتر من مرة (`if not exists` و`create or replace`). والاختبار بيرقّي من نسخة v1 (`b7594ee`) ويتأكد إن البيانات فضلت.
 - **ترتيب أي نشر:** الـ SQL الأول، بعدين الـ Edge Function، بعدين رفع الداشبورد.
